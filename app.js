@@ -2966,7 +2966,8 @@ function render() {
     view === 'ownerfinance' ? (typeof OwnerFinance !== 'undefined' ? OwnerFinance.renderPage() : '') :
     view === 'shipments' ? shipmentsPage() :
     view === 'purchases' ? purchasesPage() :
-    customersPage();
+    view === 'customers' ? customersPage() :
+    overviewPage();
 }
 
 function kpiCard(label, val, sub, icon, tone = 'blue', onClick = '') {
@@ -5663,7 +5664,7 @@ function openNewPackItem(cat = 'wood') {
   openNew('packitem', { category: cat, unit: cat === 'shock' ? 'Lần sử dụng' : cat === 'carton' ? 'Thùng' : 'Cái', qty: 0 });
 }
 
-function openNew(kind = view === 'debts' ? 'debtnote' : view === 'purchases' ? 'purchase' : view === 'finance' ? 'finance' : view === 'shipments' ? 'shipment' : view === 'incidentals' ? (incTab === 'extraship' ? 'extraship' : 'packitem') : 'order', preset = {}) {
+function openNew(kind = view === 'debts' ? 'debtnote' : view === 'ownerfinance' ? 'owner_tx' : view === 'purchases' ? 'purchase' : view === 'finance' ? 'finance' : view === 'shipments' ? 'shipment' : view === 'incidentals' ? (incTab === 'extraship' ? 'extraship' : 'packitem') : 'order', preset = {}) {
   const form = document.getElementById('recordForm');
   form.reset();
   form.dataset.kind = kind;

@@ -729,10 +729,12 @@
       ${renderPeriodBar()}
     </div>`;
 
-    if (ownerTab === 'record') return renderRecordTab(topToolbar, summary);
-    if (ownerTab === 'orders') return renderOrdersTab(topToolbar);
-    if (ownerTab === 'history') return renderHistoryTab(topToolbar);
-    return renderOverviewTab(topToolbar, summary);
+    const bodyHtml =
+      ownerTab === 'record' ? renderRecordTab(topToolbar, summary) :
+      ownerTab === 'orders' ? renderOrdersTab(topToolbar) :
+      ownerTab === 'history' ? renderHistoryTab(topToolbar) :
+      renderOverviewTab(topToolbar, summary);
+    return `<div class="owner-finance-root" data-owner-finance-root="1">${bodyHtml}</div>`;
   }
 
   // ==================== MODAL BIỂU MẪU (Tận dụng chung Modal hiện có của App) ====================
@@ -1373,6 +1375,45 @@
     }
   }
 
+  function installRouteGuard() {
+    if (typeof global.render !== 'function' || global.render._ownerFinanceGuarded) return;
+    const baseRender = global.render;
+    const guardedRender = function () {
+      const res = baseRender.apply(this, arguments);
+      const activeView = typeof view !== 'undefined' ? view : global.view;
+      if (activeView === 'ownerfinance') {
+        const contentEl = document.getElementById('content');
+        if (contentEl && !String(contentEl.innerHTML || '').includes('data-owner-finance-root="1"')) {
+          const titleEl = document.getElementById('pageTitle');
+          const descEl = document.getElementById('pageDesc');
+          const bcEl = document.getElementById('breadcrumbCurrent');
+          const actionsEl = document.getElementById('pageActions');
+          if (titleEl) titleEl.textContent = 'Quản lý Tài chính Cá nhân & Vốn Chủ Sở Hữu';
+          if (descEl) descEl.textContent = 'Tách biệt tiền kinh doanh và tiền cá nhân · Theo dõi bổ sung vốn, rút tiền, chi tiêu riêng, đơn hàng cá nhân và chuyển khoản nội bộ.';
+          if (bcEl) bcEl.textContent = 'Tài chính cá nhân';
+          if (actionsEl) {
+            actionsEl.innerHTML = `
+              <button type="button" class="btn" onclick="OwnerFinance.openNewAccount()">🏦 Tài khoản</button>
+              <button type="button" class="btn" onclick="OwnerFinance.openNewPersonalOrder()">＋ Đơn hàng cá nhân</button>
+              <button id="addBtn" type="button" class="btn primary" onclick="OwnerFinance.openNewTx('capital_in')">＋ Ghi giao dịch cá nhân</button>
+            `;
+          }
+          contentEl.innerHTML = renderPage();
+        }
+      }
+      return res;
+    };
+    guardedRender._ownerFinanceGuarded = true;
+    global.render = guardedRender;
+  }
+
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('DOMContentLoaded', installRouteGuard);
+  }
+  if (typeof setTimeout === 'function') {
+    setTimeout(installRouteGuard, 0);
+  }
+
   global.OwnerFinance = {
     OWNER_TX_TYPES,
     PERSONAL_ORDER_PAY_STATUSES,
@@ -1410,6 +1451,7 @@
     setTxFilter,
     setAccountFilter,
     setOrderStatusFilter,
-    handleSearch
+    handleSearch,
+    installRouteGuard
   };
 })(typeof window !== 'undefined' ? window : globalThis);
