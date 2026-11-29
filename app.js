@@ -338,19 +338,31 @@ function loadDB() {
         transactions: filterOutDeleted(d.transactions, delMap),
         extraShipments: filterOutDeleted(d.extraShipments, delMap),
         debtNotes: filterOutDeleted(d.debtNotes, delMap),
+        ownerAccounts: typeof OwnerFinance !== 'undefined'
+          ? OwnerFinance.resolveOwnerAccounts(d.ownerAccounts, delMap, Boolean(d._ownerAccountsInitialized || Array.isArray(d.ownerAccounts)))
+          : filterOutDeleted(d.ownerAccounts, delMap),
+        ownerTransactions: filterOutDeleted(d.ownerTransactions, delMap),
+        personalOrders: filterOutDeleted(d.personalOrders, delMap),
         packagingCatalog: resolvePackagingCatalog(d.packagingCatalog, delMap, catInit),
         logs: Array.isArray(d.logs) ? d.logs : [],
         paymentRecords: filterOutDeleted(d.paymentRecords, delMap),
         businessPeriods: Array.isArray(d.businessPeriods) ? d.businessPeriods : [],
         deletedIds: delMap,
         _catalogInitialized: true,
+        _ownerAccountsInitialized: true,
         _userModified: Boolean(d._userModified || Object.keys(delMap).length > 0)
       };
     }
     const old = localStorage.getItem('linh-logistics-orders-v1');
     if (old) {
       const arr = JSON.parse(old);
-      return { orderNotes: [], shipments: arr, purchases: [], transactions: [], extraShipments: [], debtNotes: [], packagingCatalog: samplePackagingCatalog(), logs: [], paymentRecords: [], businessPeriods: [], deletedIds: {}, _catalogInitialized: true, _userModified: true };
+      return {
+        orderNotes: [], shipments: arr, purchases: [], transactions: [], extraShipments: [], debtNotes: [],
+        ownerAccounts: typeof OwnerFinance !== 'undefined' ? OwnerFinance.defaultOwnerAccounts() : [],
+        ownerTransactions: [], personalOrders: [],
+        packagingCatalog: samplePackagingCatalog(), logs: [], paymentRecords: [], businessPeriods: [],
+        deletedIds: {}, _catalogInitialized: true, _ownerAccountsInitialized: true, _userModified: true
+      };
     }
   } catch (err) {
     console.error('Lỗi đọc dữ liệu localStorage:', err);
@@ -372,6 +384,9 @@ function loadDB() {
     ],
     extraShipments: [],
     debtNotes: [],
+    ownerAccounts: typeof OwnerFinance !== 'undefined' ? OwnerFinance.defaultOwnerAccounts() : [],
+    ownerTransactions: [],
+    personalOrders: [],
     packagingCatalog: samplePackagingCatalog(),
     logs: [
       { id: 'l1', time: nowStamp(true), action: 'Khởi động', target: 'Hệ thống', detail: 'Sẵn sàng lưu trữ và tính toán tự động' }
@@ -380,6 +395,7 @@ function loadDB() {
     businessPeriods: [],
     deletedIds: {},
     _catalogInitialized: true,
+    _ownerAccountsInitialized: true,
     _userModified: false
   };
 }
@@ -388,6 +404,10 @@ function persist(options = {}) {
   try {
     if (!db.deletedIds || typeof db.deletedIds !== 'object') db.deletedIds = {};
     if (!Array.isArray(db.debtNotes)) db.debtNotes = [];
+    if (!Array.isArray(db.ownerAccounts)) db.ownerAccounts = typeof OwnerFinance !== 'undefined' ? OwnerFinance.defaultOwnerAccounts() : [];
+    if (!Array.isArray(db.ownerTransactions)) db.ownerTransactions = [];
+    if (!Array.isArray(db.personalOrders)) db.personalOrders = [];
+    db._ownerAccountsInitialized = true;
     if (!Array.isArray(db.paymentRecords)) db.paymentRecords = [];
     if (!Array.isArray(db.businessPeriods)) db.businessPeriods = [];
     db._catalogInitialized = true;
@@ -2712,7 +2732,7 @@ function switchUserRole(role) {
   try {
     localStorage.setItem(ROLE_KEY, currentUserRole);
   } catch {}
-  if (currentUserRole === 'warehouse' && view === 'finance') {
+  if (currentUserRole === 'warehouse' && (view === 'finance' || view === 'ownerfinance')) {
     view = 'shipments';
   }
   addAuditLog('Đổi phân quyền', 'Hệ thống', `Chuyển chế độ làm việc sang quyền: ${currentUserRole.toUpperCase()}`);
@@ -2835,6 +2855,13 @@ function render() {
     sideDebtBookEl.classList.toggle('hidden', openCustomerDebtsCount === 0);
   }
 
+  const ownerFinCountEl = document.getElementById('ownerFinCount');
+  if (ownerFinCountEl) {
+    const ofCount = (db.ownerTransactions || []).length + (db.personalOrders || []).length;
+    ownerFinCountEl.textContent = ofCount;
+    ownerFinCountEl.classList.toggle('hidden', ofCount === 0);
+  }
+
   const roleShortMap = { admin: 'Admin', warehouse: 'Kho WMS', sales: 'Sale OMS' };
   const roleAvatarMap = { admin: 'AD', warehouse: 'WH', sales: 'SL' };
   const roleSelectEl = document.getElementById('roleSelect');
@@ -2848,6 +2875,8 @@ function render() {
 
   const navFinanceBtn = document.getElementById('navFinanceBtn');
   if (navFinanceBtn) navFinanceBtn.classList.toggle('hidden', currentUserRole === 'warehouse');
+  const navOwnerFinanceBtn = document.getElementById('navOwnerFinanceBtn');
+  if (navOwnerFinanceBtn) navOwnerFinanceBtn.classList.toggle('hidden', currentUserRole === 'warehouse');
   const sideFinanceBtn = document.getElementById('sideFinanceBtn');
   if (sideFinanceBtn) sideFinanceBtn.classList.toggle('hidden', currentUserRole === 'warehouse');
 
@@ -2857,6 +2886,7 @@ function render() {
     debts: ['Sổ Ghi Nợ · Tự Động Gom Nợ Đơn & Ghi Nợ Riêng', 'Tự động ghi nợ mọi đơn khách chưa thanh toán đủ + ghi khoản nợ lẻ riêng. Mọi khoản nợ vẫn hiển thị ở phần cuối như bình thường.'],
     incidentals: ['Quản lý Chi phí phát sinh & Lợi nhuận Đóng gói', 'Quản lý Cước ship phát sinh và 3 danh mục Đóng hộp gỗ, Đóng hộp carton, Chống sốc.'],
     finance: ['Thu chi, Công nợ & Báo cáo Lợi nhuận', 'Theo dõi minh bạch dòng tiền theo Ngày / Tháng / Năm, lãi dịch vụ đóng gói và lịch sử chỉnh sửa.'],
+    ownerfinance: ['Quản lý Tài chính Cá nhân & Vốn Chủ Sở Hữu', 'Tách biệt tiền kinh doanh và tiền cá nhân · Theo dõi bổ sung vốn, rút tiền, chi tiêu riêng, đơn hàng cá nhân và chuyển khoản nội bộ.'],
     shipments: ['Quản lý Đơn ký gửi kho (WMS)', 'Theo dõi mã vận đơn Trung Quốc - Việt Nam, quy cách đóng gói và tiến độ xuất nhập kho.'],
     purchases: ['Quản lý Yêu cầu mua hộ (OMS)', 'Báo giá link sản phẩm Taobao/1688/Pinduoduo/WeChat, xác nhận thanh toán và chuyển sang tính lãi 1 chạm.'],
     customers: ['Danh bạ khách hàng & Công nợ', 'Tổng hợp mã khách hàng DR, số lượng đơn, số điện thoại và công nợ theo từng khách.']
@@ -2868,6 +2898,7 @@ function render() {
     debts: 'Sổ Ghi Nợ',
     incidentals: 'Chi phí phát sinh',
     finance: 'Thu chi & Báo cáo',
+    ownerfinance: 'Tài chính cá nhân',
     shipments: 'Đơn ký gửi kho',
     purchases: 'Yêu cầu mua hộ',
     customers: 'Khách hàng'
@@ -2908,6 +2939,12 @@ function render() {
       <button type="button" class="btn" onclick="openNew('order')">＋ Note đơn</button>
       <button id="addBtn" type="button" class="btn primary" onclick="openNew('finance')">＋ Ghi khoản thu / chi</button>
     `;
+  } else if (view === 'ownerfinance') {
+    actionsEl.innerHTML = `
+      <button type="button" class="btn" onclick="OwnerFinance.openNewAccount()">🏦 Tài khoản</button>
+      <button type="button" class="btn" onclick="OwnerFinance.openNewPersonalOrder()">＋ Đơn hàng cá nhân</button>
+      <button id="addBtn" type="button" class="btn primary" onclick="OwnerFinance.openNewTx('capital_in')">＋ Ghi giao dịch cá nhân</button>
+    `;
   } else if (view === 'customers') {
     actionsEl.innerHTML = `
       <button type="button" class="btn" onclick="openNew('debtnote')">📝 Ghi nợ riêng</button>
@@ -2926,6 +2963,7 @@ function render() {
     view === 'debts' ? debtsPage() :
     view === 'incidentals' ? incidentalsPage() :
     view === 'finance' ? financePage() :
+    view === 'ownerfinance' ? (typeof OwnerFinance !== 'undefined' ? OwnerFinance.renderPage() : '') :
     view === 'shipments' ? shipmentsPage() :
     view === 'purchases' ? purchasesPage() :
     customersPage();
@@ -5550,6 +5588,8 @@ function markFormDirty() {
     updatePackItemCalcPreview();
   } else if (kind === 'debtnote') {
     updateDebtNoteCalcPreview();
+  } else if ((kind === 'owner_tx' || kind === 'personal_order') && typeof OwnerFinance !== 'undefined') {
+    OwnerFinance.updateModalPreview(kind);
   }
 }
 
@@ -5630,11 +5670,14 @@ function openNew(kind = view === 'debts' ? 'debtnote' : view === 'purchases' ? '
   form.dataset.id = '';
   formDirty = false;
   hideFormError();
-  document.getElementById('modalBox')?.classList.toggle('wide', kind === 'order' || kind === 'packitem' || kind === 'debtnote');
+  document.getElementById('modalBox')?.classList.toggle('wide', ['order', 'packitem', 'debtnote', 'owner_tx', 'personal_order'].includes(kind));
 
   document.getElementById('modalTitle').textContent =
     kind === 'order' ? 'Tạo Note đơn & Tính lãi tự động' :
     kind === 'debtnote' ? '📒 Ghi khoản nợ riêng (Tự đồng bộ Sổ Ghi Nợ & Phần cuối)' :
+    kind === 'owner_tx' ? '💸 Ghi nhận Giao dịch Tài chính Cá nhân' :
+    kind === 'personal_order' ? '📦 Thêm Đơn hàng Cá nhân (Không tính vào Logistics)' :
+    kind === 'owner_account' ? '🏦 Thêm Tài khoản theo dõi' :
     kind === 'extraship' ? 'Thêm Cước ship phát sinh (Khách thanh toán)' :
     kind === 'packitem' ? 'Thêm sản phẩm / dịch vụ đóng gói' :
     kind === 'purchase' ? 'Thêm yêu cầu mua hộ' :
@@ -5651,6 +5694,7 @@ function openNew(kind = view === 'debts' ? 'debtnote' : view === 'purchases' ? '
   if (kind === 'order') updateOrderCalcPreview();
   else if (kind === 'packitem') updatePackItemCalcPreview();
   else if (kind === 'debtnote') updateDebtNoteCalcPreview();
+  else if ((kind === 'owner_tx' || kind === 'personal_order') && typeof OwnerFinance !== 'undefined') OwnerFinance.updateModalPreview(kind);
   else document.getElementById('calcPreviewZone').innerHTML = '';
 
   document.getElementById('modal').classList.add('open');
@@ -5741,6 +5785,9 @@ function editRecord(kind, id) {
   const list =
     kind === 'order' ? db.orderNotes :
     kind === 'debtnote' ? db.debtNotes :
+    kind === 'owner_tx' ? db.ownerTransactions :
+    kind === 'personal_order' ? db.personalOrders :
+    kind === 'owner_account' ? db.ownerAccounts :
     kind === 'shipment' ? db.shipments :
     kind === 'purchase' ? db.purchases :
     kind === 'extraship' ? db.extraShipments :
@@ -5754,11 +5801,14 @@ function editRecord(kind, id) {
   form.dataset.id = id;
   formDirty = false;
   hideFormError();
-  document.getElementById('modalBox')?.classList.toggle('wide', kind === 'order' || kind === 'packitem' || kind === 'debtnote');
+  document.getElementById('modalBox')?.classList.toggle('wide', ['order', 'packitem', 'debtnote', 'owner_tx', 'personal_order'].includes(kind));
 
   document.getElementById('modalTitle').textContent =
     kind === 'order' ? 'Cập nhật Note đơn · Đóng gói & Bảng tính' :
     kind === 'debtnote' ? 'Cập nhật Khoản Ghi Nợ Riêng' :
+    kind === 'owner_tx' ? 'Cập nhật Giao dịch Tài chính Cá nhân' :
+    kind === 'personal_order' ? 'Cập nhật Đơn hàng Cá nhân' :
+    kind === 'owner_account' ? 'Cập nhật Tài khoản & Số dư đầu kỳ' :
     kind === 'extraship' ? 'Cập nhật Cước ship phát sinh' :
     kind === 'packitem' ? 'Cập nhật sản phẩm / dịch vụ đóng gói' :
     kind === 'purchase' ? 'Cập nhật yêu cầu mua hộ' :
@@ -5774,6 +5824,7 @@ function editRecord(kind, id) {
   if (kind === 'order') updateOrderCalcPreview();
   else if (kind === 'packitem') updatePackItemCalcPreview();
   else if (kind === 'debtnote') updateDebtNoteCalcPreview();
+  else if ((kind === 'owner_tx' || kind === 'personal_order') && typeof OwnerFinance !== 'undefined') OwnerFinance.updateModalPreview(kind);
   else document.getElementById('calcPreviewZone').innerHTML = '';
 
   renderRecordHistory(o);
@@ -6206,6 +6257,9 @@ function onSelectExtraShipOrder(orderId) {
 }
 
 function renderFields(kind, o) {
+  if (['owner_tx', 'personal_order', 'owner_account'].includes(kind) && typeof OwnerFinance !== 'undefined') {
+    if (OwnerFinance.renderModalFields(kind, o)) return;
+  }
   if (kind === 'order') {
     const line = o.lineType || 'Xách tay';
     const currentPlat = normalizePlatformName(o.platform || '');
@@ -6559,6 +6613,10 @@ function saveRecord(e) {
   const stamp = nowStamp();
   const stampFull = nowStamp(true);
   const nowMs = Date.now();
+
+  if (['owner_tx', 'personal_order', 'owner_account'].includes(kind) && typeof OwnerFinance !== 'undefined') {
+    if (OwnerFinance.saveModalRecord(kind, id, stamp, stampFull, nowMs)) return;
+  }
 
   if (kind === 'extraship') {
     const orderCode = val('orderCode');
@@ -6954,10 +7012,30 @@ function deleteRecord(confirmedInline = false) {
   const kind = f.dataset.kind;
   const id = f.dataset.id;
   if (!id) return;
+  if (kind === 'owner_account' && typeof OwnerFinance !== 'undefined') {
+    OwnerFinance.deleteAccount(id);
+    return;
+  }
+  if (kind === 'personal_order' && typeof OwnerFinance !== 'undefined') {
+    if (!confirmedInline && !confirm('Xóa đơn hàng cá nhân này?')) return;
+    saveAutoSnapshot(`Trước khi xóa đơn cá nhân ${id}`, true);
+    markDeletedId(id);
+    const linkedIds = (db.ownerTransactions || []).filter(t => t.id === `otx_po_${id}` || t.personalOrderId === id).map(t => t.id);
+    linkedIds.forEach(lid => markDeletedId(lid));
+    db.ownerTransactions = (db.ownerTransactions || []).filter(t => !linkedIds.includes(t.id));
+    db.personalOrders = (db.personalOrders || []).filter(x => x.id !== id);
+    addAuditLog('Xóa đơn hàng cá nhân', id, `Đã xóa đơn cá nhân và ${linkedIds.length} bút toán liên kết`);
+    persist();
+    closeModal();
+    render();
+    toast(`Đã xóa đơn hàng cá nhân (đã tạo mốc dự phòng · ${nowStamp()})`);
+    return;
+  }
   if (!confirmedInline && !confirm('Xóa mục này khỏi danh sách?')) return;
   const key =
     kind === 'order' ? 'orderNotes' :
     kind === 'debtnote' ? 'debtNotes' :
+    kind === 'owner_tx' ? 'ownerTransactions' :
     kind === 'shipment' ? 'shipments' :
     kind === 'purchase' ? 'purchases' :
     kind === 'extraship' ? 'extraShipments' :
@@ -7047,12 +7125,18 @@ function importData(e, mergeMode = false) {
         transactions: filterOutDeleted(d.transactions, inDel),
         extraShipments: filterOutDeleted(d.extraShipments, inDel),
         debtNotes: filterOutDeleted(d.debtNotes, inDel),
+        ownerAccounts: typeof OwnerFinance !== 'undefined'
+          ? OwnerFinance.resolveOwnerAccounts(d.ownerAccounts, inDel, Boolean(d._ownerAccountsInitialized || Array.isArray(d.ownerAccounts)))
+          : filterOutDeleted(d.ownerAccounts, inDel),
+        ownerTransactions: filterOutDeleted(d.ownerTransactions, inDel),
+        personalOrders: filterOutDeleted(d.personalOrders, inDel),
         packagingCatalog: resolvePackagingCatalog(d.packagingCatalog, inDel, Boolean(d._catalogInitialized || Array.isArray(d.packagingCatalog))),
         logs: Array.isArray(d.logs) ? d.logs : [],
         paymentRecords: filterOutDeleted(d.paymentRecords, inDel),
         businessPeriods: Array.isArray(d.businessPeriods) ? d.businessPeriods : [],
         deletedIds: inDel,
         _catalogInitialized: true,
+        _ownerAccountsInitialized: true,
         _userModified: true
       };
       if (mergeMode) {
@@ -7142,6 +7226,8 @@ function dbCounts(d = db) {
     transactions: (d.transactions || []).length,
     extraShipments: (d.extraShipments || []).length,
     debtNotes: (d.debtNotes || []).length,
+    ownerTransactions: (d.ownerTransactions || []).length,
+    personalOrders: (d.personalOrders || []).length,
     packagingCatalog: (d.packagingCatalog || []).length
   };
 }
@@ -7209,12 +7295,18 @@ function restoreAutoSnapshot(snapId) {
     transactions: filterOutDeleted(d.transactions, snapDel),
     extraShipments: filterOutDeleted(d.extraShipments, snapDel),
     debtNotes: filterOutDeleted(d.debtNotes, snapDel),
+    ownerAccounts: typeof OwnerFinance !== 'undefined'
+      ? OwnerFinance.resolveOwnerAccounts(d.ownerAccounts, snapDel, Boolean(d._ownerAccountsInitialized || Array.isArray(d.ownerAccounts)))
+      : filterOutDeleted(d.ownerAccounts, snapDel),
+    ownerTransactions: filterOutDeleted(d.ownerTransactions, snapDel),
+    personalOrders: filterOutDeleted(d.personalOrders, snapDel),
     packagingCatalog: resolvePackagingCatalog(d.packagingCatalog, snapDel, Boolean(d._catalogInitialized || Array.isArray(d.packagingCatalog))),
     logs: Array.isArray(d.logs) ? d.logs : [],
     paymentRecords: filterOutDeleted(d.paymentRecords, snapDel),
     businessPeriods: Array.isArray(d.businessPeriods) ? d.businessPeriods : [],
     deletedIds: snapDel,
     _catalogInitialized: true,
+    _ownerAccountsInitialized: true,
     _userModified: true
   };
   reconcileBusinessPeriods(undefined, { skipPersist: true, silent: true });
@@ -7242,10 +7334,12 @@ function isUntouchedSeedDB(candidate) {
   const txs = candidate.transactions || [];
   const extras = candidate.extraShipments || [];
   const dnotes = candidate.debtNotes || [];
+  const otxs = candidate.ownerTransactions || [];
+  const pords = candidate.personalOrders || [];
   const packs = candidate.packagingCatalog || [];
 
   if (orders.length !== 2 || ships.length !== 3 || buys.length !== 2 || txs.length !== 2) return false;
-  if (extras.length > 0 || dnotes.length > 0) return false;
+  if (extras.length > 0 || dnotes.length > 0 || otxs.length > 0 || pords.length > 0) return false;
   if (orders.some(x => !seedOrderIds.has(x.id) || (x.history && x.history.length > 1) || x.updatedAtMs)) return false;
   if (ships.some(x => !seedShipIds.has(x.id) || (x.history && x.history.length > 0) || x.updatedAtMs)) return false;
   if (buys.some(x => !seedBuyIds.has(x.id) || (x.history && x.history.length > 0) || x.updatedAtMs)) return false;
@@ -7264,6 +7358,9 @@ function normalizeIncomingDB(raw) {
     transactions: toArr(raw.transactions),
     extraShipments: toArr(raw.extraShipments),
     debtNotes: toArr(raw.debtNotes),
+    ownerAccounts: toArr(raw.ownerAccounts),
+    ownerTransactions: toArr(raw.ownerTransactions),
+    personalOrders: toArr(raw.personalOrders),
     packagingCatalog: toArr(raw.packagingCatalog),
     logs: toArr(raw.logs),
     paymentRecords: toArr(raw.paymentRecords),
@@ -7278,7 +7375,8 @@ function smartMergeDB(localDb, remoteRaw, opts = {}) {
 
   const remoteHasData =
     remoteDb.orderNotes.length + remoteDb.shipments.length + remoteDb.purchases.length +
-    remoteDb.transactions.length + remoteDb.extraShipments.length + remoteDb.debtNotes.length > 0;
+    remoteDb.transactions.length + remoteDb.extraShipments.length + remoteDb.debtNotes.length +
+    remoteDb.ownerTransactions.length + remoteDb.personalOrders.length > 0;
 
   // Nếu máy mới mở lần đầu (chỉ có dữ liệu mẫu chưa sửa) và trên mây đã có dữ liệu thật -> tải thẳng dữ liệu thật về
   if (remoteHasData && isUntouchedSeedDB(localDb)) {
@@ -7289,12 +7387,16 @@ function smartMergeDB(localDb, remoteRaw, opts = {}) {
       transactions: remoteDb.transactions,
       extraShipments: remoteDb.extraShipments,
       debtNotes: remoteDb.debtNotes,
+      ownerAccounts: remoteDb.ownerAccounts.length ? remoteDb.ownerAccounts : (typeof OwnerFinance !== 'undefined' ? OwnerFinance.defaultOwnerAccounts() : []),
+      ownerTransactions: remoteDb.ownerTransactions,
+      personalOrders: remoteDb.personalOrders,
       packagingCatalog: Array.isArray(remoteDb.packagingCatalog) ? remoteDb.packagingCatalog : [],
       logs: remoteDb.logs.slice(0, 300),
       paymentRecords: remoteDb.paymentRecords,
       businessPeriods: remoteDb.businessPeriods,
       deletedIds: remoteDb.deletedIds || {},
       _catalogInitialized: true,
+      _ownerAccountsInitialized: true,
       _userModified: true
     };
   }
@@ -7364,12 +7466,16 @@ function smartMergeDB(localDb, remoteRaw, opts = {}) {
     transactions: mergeList(localDb.transactions, remoteDb.transactions),
     extraShipments: mergeList(localDb.extraShipments, remoteDb.extraShipments),
     debtNotes: mergeList(localDb.debtNotes, remoteDb.debtNotes),
+    ownerAccounts: mergeList(localDb.ownerAccounts, remoteDb.ownerAccounts),
+    ownerTransactions: mergeList(localDb.ownerTransactions, remoteDb.ownerTransactions),
+    personalOrders: mergeList(localDb.personalOrders, remoteDb.personalOrders),
     packagingCatalog: mergedPack,
     logs: mergedLogs,
     paymentRecords: mergeList(localDb.paymentRecords, remoteDb.paymentRecords),
     businessPeriods: mergePeriods(localDb.businessPeriods, remoteDb.businessPeriods),
     deletedIds: mergedDeleted,
     _catalogInitialized: true,
+    _ownerAccountsInitialized: true,
     _userModified: true
   };
 }
@@ -8179,6 +8285,7 @@ function buildAppContextForDeepSeek() {
     debts: 'Sổ Ghi Nợ (Tự gom nợ đơn & Ghi nợ riêng)',
     incidentals: `Chi phí phát sinh & Đóng gói (Tab đang mở: ${incTab === 'extraship' ? '1. Cước ship phát sinh' : incTab === 'wood' ? '2. Đóng hộp gỗ' : incTab === 'carton' ? '3. Đóng hộp carton' : '4. Chống sốc'})`,
     finance: `Thu chi & Báo cáo (Tab đang mở: ${financeTab === 'cashflow' ? 'Thu chi & Dòng tiền' : financeTab === 'periods' ? 'Kỳ chốt 26' : financeTab === 'debts' ? 'Công nợ Khách & Kho' : financeTab === 'report' ? 'Báo cáo AI' : 'Lịch sử chỉnh sửa'})`,
+    ownerfinance: 'Quản lý Tài chính Cá nhân & Vốn Chủ Sở Hữu (Tách biệt Logistics)',
     shipments: 'Đơn ký gửi kho (WMS)',
     purchases: 'Yêu cầu mua hộ (OMS)',
     customers: 'Danh bạ khách hàng & Công nợ'
@@ -8201,6 +8308,7 @@ SƠ ĐỒ CHỨC NĂNG APP DAIRYCOW LOGISTICS (để tư vấn & hướng dẫn 
 2b. Sổ Ghi Nợ riêng (Menu trái & Thanh trên): Tự động gom mọi đơn khách đang nợ + cho thêm Khoản ghi nợ riêng ngoài đơn (đang có ${(db.debtNotes || []).filter(d => getDebtNoteRemaining(d) > 0).length} khoản ghi nợ riêng mở), sau khi ghi nợ vẫn hiện ở phần cuối trang như bình thường.
 3. Chi phí phát sinh (4 tab): 1. Cước ship phát sinh (cộng vào phải thu khách, không tính lợi nhuận mặc định), 2. Đóng hộp gỗ, 3. Đóng hộp carton, 4. Chống sốc (có công cụ chia giá vốn theo số lần dùng/cuộn). Hiện tổng lãi đóng gói: ${money(incSum.totalPackProfit)}đ (Gỗ ${money(incSum.woodProfit)}đ, Carton ${money(incSum.cartonProfit)}đ, Chống sốc ${money(incSum.shockProfit)}đ); Cước ship PS: tổng ${money(incSum.totalExtraShip)}đ (chưa thu ${money(incSum.uncollectedExtraShip)}đ).
 4. Thu chi & Báo cáo: Tab Thu chi, Kỳ chốt 26 (tra cứu lịch sử các kỳ đã chốt & đối chiếu công nợ), Công nợ Khách & Kho, Báo cáo AI, Lịch sử sửa (Audit Log).
+4b. Tài chính cá nhân (Owner Finance — hoàn toàn độc lập với Lợi nhuận Logistics): Quản lý số dư tài khoản Kinh doanh & Cá nhân, Bổ sung vốn, Rút tiền chủ sở hữu, Chi tiêu cá nhân, Đơn hàng cá nhân và Chuyển tiền nội bộ.${typeof OwnerFinance !== 'undefined' ? (() => { const ofS = OwnerFinance.calcOwnerFinanceSummary('all'); return ` (Hiện tại: TK Kinh doanh ${money(ofS.businessBalance)}đ · TK Cá nhân ${money(ofS.personalBalance)}đ · Tổng nắm giữ ${money(ofS.totalOwnerHolding)}đ · Bổ sung vốn ${money(ofS.totalCapitalIn)}đ · Rút ra ${money(ofS.totalWithdrawn)}đ · Chi cá nhân ${money(ofS.totalPersonalExpense)}đ · Đơn cá nhân ${money(ofS.totalPersonalOrdersValue)}đ)`; })() : ''}
 5. Đồng bộ & Sao lưu: Nút "☁ Đồng bộ & Sao lưu" trên thanh công cụ có đồng bộ Firebase 2 chiều + 10 mốc dự phòng tự động chống xóa nhầm + xuất/nhập JSON.
 
 DỮ LIỆU THẬT TỪ ỨNG DỤNG DAIRYCOW LOGISTICS (Thời điểm: ${nowStamp(true)}, Múi giờ: ${APP_TIMEZONE})

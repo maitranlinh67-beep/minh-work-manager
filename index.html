@@ -115,6 +115,11 @@
           <span class="nav-label">Thu chi & Báo cáo</span>
           <span class="nav-count warn hidden" id="debtCount" title="Khoản công nợ cần thu/trả">0</span>
         </button>
+        <button type="button" class="nav" data-view="ownerfinance" id="navOwnerFinanceBtn" onclick="setView('ownerfinance',this)">
+          <span class="ico nav-dot c-emerald" aria-hidden="true">💳</span>
+          <span class="nav-label">Tài chính cá nhân</span>
+          <span class="nav-count hidden" id="ownerFinCount" title="Giao dịch & đơn cá nhân">0</span>
+        </button>
         <button type="button" class="nav" data-view="customers" onclick="setView('customers',this)">
           <span class="ico nav-dot c-teal" aria-hidden="true">👤</span>
           <span class="nav-label">Danh bạ khách hàng</span>
@@ -289,6 +294,7 @@
 
   <datalist id="customerSuggestions"></datalist>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="owner-finance.js" defer></script>
   <script src="app.js" defer></script>
 </body>
 </html>
