@@ -40,6 +40,7 @@ const orderStages = [
   'Đã về kho VN',
   'Đã giao khách',
   'Hoàn tất / Đã tất toán',
+  'Hoàn Gửi Lại Trung Quốc',
   'Đã hủy'
 ];
 const shipStages = [
@@ -72,6 +73,8 @@ let incMonth = dateKey().slice(0, 7);
 let incFromDate = dateKey().slice(0, 8) + '01';
 let incToDate = dateKey();
 let draftOrderPackItems = [];
+let draftOrderManualProfits = [];
+let editingInlineManualProfitId = '';
 let query = '';
 let todoFilter = 'all';
 let periodMode = 'bizperiod'; // 'bizperiod' | 'day' | 'month' | 'year' | 'all'
@@ -338,6 +341,7 @@ function loadDB() {
         transactions: filterOutDeleted(d.transactions, delMap),
         extraShipments: filterOutDeleted(d.extraShipments, delMap),
         debtNotes: filterOutDeleted(d.debtNotes, delMap),
+        manualProfits: filterOutDeleted(d.manualProfits, delMap),
         ownerAccounts: typeof OwnerFinance !== 'undefined'
           ? OwnerFinance.resolveOwnerAccounts(d.ownerAccounts, delMap, Boolean(d._ownerAccountsInitialized || Array.isArray(d.ownerAccounts)))
           : filterOutDeleted(d.ownerAccounts, delMap),
@@ -357,7 +361,7 @@ function loadDB() {
     if (old) {
       const arr = JSON.parse(old);
       return {
-        orderNotes: [], shipments: arr, purchases: [], transactions: [], extraShipments: [], debtNotes: [],
+        orderNotes: [], shipments: arr, purchases: [], transactions: [], extraShipments: [], debtNotes: [], manualProfits: [],
         ownerAccounts: typeof OwnerFinance !== 'undefined' ? OwnerFinance.defaultOwnerAccounts() : [],
         ownerTransactions: [], personalOrders: [],
         packagingCatalog: samplePackagingCatalog(), logs: [], paymentRecords: [], businessPeriods: [],
@@ -384,6 +388,7 @@ function loadDB() {
     ],
     extraShipments: [],
     debtNotes: [],
+    manualProfits: [],
     ownerAccounts: typeof OwnerFinance !== 'undefined' ? OwnerFinance.defaultOwnerAccounts() : [],
     ownerTransactions: [],
     personalOrders: [],
@@ -404,6 +409,7 @@ function persist(options = {}) {
   try {
     if (!db.deletedIds || typeof db.deletedIds !== 'object') db.deletedIds = {};
     if (!Array.isArray(db.debtNotes)) db.debtNotes = [];
+    if (!Array.isArray(db.manualProfits)) db.manualProfits = [];
     if (!Array.isArray(db.ownerAccounts)) db.ownerAccounts = typeof OwnerFinance !== 'undefined' ? OwnerFinance.defaultOwnerAccounts() : [];
     if (!Array.isArray(db.ownerTransactions)) db.ownerTransactions = [];
     if (!Array.isArray(db.personalOrders)) db.personalOrders = [];
@@ -643,8 +649,156 @@ function selectOrderPlatform(appVal) {
 function statusClass(s) {
   if (['Đã về kho Việt Nam', 'Đã về kho VN', 'Đã giao khách', 'Hoàn tất / Đã tất toán', 'Đặt hàng thành công', 'Đã thanh toán', 'Đã thanh toán hộ', 'Đã thu'].includes(s)) return 's-green';
   if (['Mới tạo / Chờ xử lý', 'Chờ khách thanh toán', 'Chờ người bán gửi', 'Chờ xác nhận', 'Chờ báo giá', 'Chờ thanh toán', 'Thu một phần'].includes(s)) return 's-amber';
+  if (s === 'Hoàn Gửi Lại Trung Quốc') return 's-purple';
   if (s === 'Đã hủy' || s === 'Chưa thu') return 's-red';
   return 's-blue';
+}
+
+// ============================================================================
+// TỰ GHI LÃI ĐƠN HÀNG (BỔ SUNG LÃI KHÔNG GHI ĐÈ LÃI TỰ ĐỘNG, KHÔNG TẠO THU CHI)
+// ============================================================================
+function nowDateTimeLocal(dateObj = getAppNow()) {
+  const p = getVNParts(dateObj);
+  return `${p.year}-${pad2(p.month)}-${pad2(p.day)}T${pad2(p.hour)}:${pad2(p.minute)}`;
+}
+
+function normalizeRecordedAt(raw) {
+  const s = String(raw || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s)) return s.slice(0, 16);
+  if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(s)) return s.slice(0, 16).replace(' ', 'T');
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return `${s}T00:00`;
+  return nowDateTimeLocal();
+}
+
+function formatRecordedAtDisplay(raw) {
+  const norm = normalizeRecordedAt(raw);
+  const [dPart, tPart] = norm.split('T');
+  const [y, m, d] = (dPart || '').split('-');
+  if (!y || !m || !d) return norm;
+  return `${tPart || '00:00'} - ${d}/${m}/${y}`;
+}
+
+function getManualProfitsForOrder(orderOrId) {
+  if (orderOrId && typeof orderOrId === 'object' && Array.isArray(orderOrId._draftManualProfits)) {
+    return [...orderOrId._draftManualProfits].sort((a, b) =>
+      String(b.recordedAt || '').localeCompare(String(a.recordedAt || '')) || (Number(b.updatedAtMs) || 0) - (Number(a.updatedAtMs) || 0)
+    );
+  }
+  const orderId = typeof orderOrId === 'string' ? orderOrId : (orderOrId?.id || '');
+  if (!orderId) return [];
+  return (db?.manualProfits || [])
+    .filter(x => x && x.orderId === orderId)
+    .sort((a, b) =>
+      String(b.recordedAt || '').localeCompare(String(a.recordedAt || '')) || (Number(b.updatedAtMs) || 0) - (Number(a.updatedAtMs) || 0)
+    );
+}
+
+function findDuplicateManualProfit(list, { orderId, amount, reason, recordedAt, excludeId = '' }) {
+  const normReason = String(reason || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const normRec = normalizeRecordedAt(recordedAt);
+  const normAmt = Math.round(parseNum(amount));
+  return (list || []).find(x => {
+    if (!x) return false;
+    if (excludeId && x.id === excludeId) return false;
+    return (
+      String(x.orderId || '') === String(orderId || '') &&
+      Math.round(parseNum(x.amount)) === normAmt &&
+      String(x.reason || '').trim().toLowerCase().replace(/\s+/g, ' ') === normReason &&
+      normalizeRecordedAt(x.recordedAt) === normRec
+    );
+  }) || null;
+}
+
+function purgeManualProfitsForOrder(orderId) {
+  if (!orderId || !Array.isArray(db.manualProfits)) return 0;
+  const targets = db.manualProfits.filter(x => x && x.orderId === orderId);
+  if (!targets.length) return 0;
+  targets.forEach(x => markDeletedId(x.id));
+  db.manualProfits = db.manualProfits.filter(x => !x || x.orderId !== orderId);
+  return targets.length;
+}
+
+function upsertManualProfitEntry({ id = '', orderId = '', amount = 0, reason = '', recordedAt = '' }) {
+  const ord = (db.orderNotes || []).find(x => x.id === orderId);
+  if (!ord) return { ok: false, error: 'Vui lòng chọn Đơn hàng áp dụng hợp lệ.', field: 'orderId' };
+  if (ord.status === 'Đã hủy') return { ok: false, error: 'Không thể tự ghi lãi cho đơn hàng đã hủy.', field: 'orderId' };
+  const amt = Math.round(parseNum(amount));
+  if (amt <= 0) return { ok: false, error: 'Vui lòng nhập Số tiền lãi tự ghi (VND) lớn hơn 0.', field: 'amount' };
+  const cleanReason = String(reason || '').trim();
+  if (!cleanReason) return { ok: false, error: 'Vui lòng nhập Ghi chú / Lý do tự ghi lãi (mỗi khoản cần ghi chú riêng).', field: 'reason' };
+
+  if (!Array.isArray(db.manualProfits)) db.manualProfits = [];
+  const normRec = normalizeRecordedAt(recordedAt);
+  const dup = findDuplicateManualProfit(db.manualProfits, { orderId, amount: amt, reason: cleanReason, recordedAt: normRec, excludeId: id });
+  if (dup) {
+    return { ok: false, error: 'Khoản tự ghi lãi này đã tồn tại trên đơn hàng (trùng số tiền, ghi chú và thời gian). Không ghi nhận trùng dữ liệu.', field: 'reason' };
+  }
+
+  const prev = id ? db.manualProfits.find(x => x.id === id) : null;
+  const stamp = nowStamp();
+  const stampFull = nowStamp(true);
+  const nowMs = Date.now();
+  const history = Array.isArray(prev?.history) ? [...prev.history] : [];
+
+  const item = {
+    id: prev ? prev.id : (id || ('mp_' + makeId())),
+    orderId: ord.id,
+    orderCode: ord.code || '',
+    customer: ord.customer || '',
+    product: ord.product || ord.goodsType || '',
+    amount: amt,
+    reason: cleanReason,
+    recordedAt: normRec,
+    recordedAtDisplay: formatRecordedAtDisplay(normRec),
+    date: normRec.slice(0, 10),
+    updatedAt: stamp,
+    updatedAtMs: nowMs,
+    history
+  };
+  const detail = `${ord.code || ord.id} · ${ord.customer} · +${money(amt)} ₫ (${cleanReason})`;
+  item.history.unshift({ time: stampFull, action: prev ? 'Chỉnh sửa tự ghi lãi' : 'Tự ghi lãi đơn hàng', detail });
+
+  if (db.deletedIds && db.deletedIds[item.id]) delete db.deletedIds[item.id];
+  db.manualProfits = prev ? db.manualProfits.map(x => x.id === item.id ? item : x) : [item, ...db.manualProfits];
+
+  if (!Array.isArray(ord.history)) ord.history = [];
+  ord.history.unshift({
+    time: stampFull,
+    action: prev ? 'Sửa khoản Tự Ghi Lãi' : 'Thêm Tự Ghi Lãi',
+    detail: `+${money(amt)} ₫ · Lý do: ${cleanReason} (Không tạo thu/chi)`
+  });
+  addAuditLog(prev ? 'Sửa tự ghi lãi đơn' : 'Tự ghi lãi đơn hàng', `${ord.customer} (${ord.code || ord.id})`, detail);
+  recordClosedPeriodAdjustment(ord.date, prev ? 'Sửa khoản tự ghi lãi đơn kỳ đã chốt' : 'Thêm tự ghi lãi đơn kỳ đã chốt', `${ord.customer} (${ord.code || ord.id})`, detail);
+
+  if (!persist()) return { ok: false, error: 'Lỗi lưu dữ liệu trình duyệt.' };
+  return { ok: true, item, isEdit: Boolean(prev) };
+}
+
+function deleteManualProfitEntry(id, opts = {}) {
+  if (!id || !Array.isArray(db.manualProfits)) return false;
+  const target = db.manualProfits.find(x => x.id === id);
+  if (!target) return false;
+  if (!opts.skipConfirm && !confirm(`Xóa khoản Tự Ghi Lãi +${money(target.amount)} ₫ ("${target.reason}")?`)) return false;
+  const ord = (db.orderNotes || []).find(x => x.id === target.orderId);
+  saveAutoSnapshot(`Trước khi xóa tự ghi lãi ${target.customer || target.orderCode || id}`, true);
+  if (ord?.date) {
+    recordClosedPeriodAdjustment(ord.date, 'Xóa tự ghi lãi đơn kỳ đã chốt', `${ord.customer} (${ord.code || ord.id})`, `Xóa +${money(target.amount)} ₫ (${target.reason})`);
+  }
+  markDeletedId(id);
+  db.manualProfits = db.manualProfits.filter(x => x.id !== id);
+  if (ord) {
+    if (!Array.isArray(ord.history)) ord.history = [];
+    ord.history.unshift({
+      time: nowStamp(true),
+      action: 'Xóa khoản Tự Ghi Lãi',
+      detail: `Đã xóa +${money(target.amount)} ₫ · Lý do cũ: ${target.reason}`
+    });
+  }
+  addAuditLog('Xóa tự ghi lãi đơn', `${target.customer || ord?.customer || ''} (${target.orderCode || ord?.code || ''})`, `Đã xóa +${money(target.amount)} ₫ (${target.reason})`);
+  persist();
+  if (!opts.skipRender) render();
+  if (!opts.silentToast) toast(`✓ Đã xóa khoản tự ghi lãi & cập nhật lại lợi nhuận (${nowStamp()})`);
+  return true;
 }
 
 function statusSelect(kind, id, current, stages) {
@@ -678,6 +832,11 @@ function calcOrderMetrics(o) {
       autoCollectCustomer: 0,
       totalCollectCustomer: 0,
       totalPayout: 0,
+      autoProfit: 0,
+      manualProfit: 0,
+      manualProfitCount: 0,
+      manualProfitEntries: [],
+      finalProfit: 0,
       netProfit: 0,
       customerPaid: 0,
       autoCustomerDebt: 0,
@@ -746,8 +905,17 @@ function calcOrderMetrics(o) {
   const autoCollectCustomer = (includeGoods ? finalGoodsVnd : 0) + (includeShip ? shipCharge : 0) + serviceFee + packCharge + extraShipTotal;
   const totalPayout = (includeGoods ? baseGoodsCostVnd : 0) + shipCost + packCost + extraCost;
 
-  // 5. Lợi nhuận thực tế của đơn (KHÔNG bị biến đổi khi người dùng nhập Khung Ghi Nợ)
-  const netProfit = shipProfit + serviceFee + fxProfit + packProfit - extraCost;
+  // 5. Lợi nhuận tự động của hệ thống (KHÔNG thay đổi công thức gốc & không bị biến đổi khi nhập Khung Ghi Nợ)
+  const autoProfit = shipProfit + serviceFee + fxProfit + packProfit - extraCost;
+
+  // 5b. Lãi tự ghi bổ sung của đơn (không ghi đè lợi nhuận tự động, không tự tạo thu/chi)
+  const manualProfitEntries = getManualProfitsForOrder(o);
+  const manualProfit = manualProfitEntries.reduce((sum, x) => sum + Math.round(parseNum(x.amount)), 0);
+  const manualProfitCount = manualProfitEntries.length;
+
+  // 5c. Lợi nhuận cuối cùng của đơn = Lợi nhuận tự động + Tổng lãi tự ghi
+  const finalProfit = autoProfit + manualProfit;
+  const netProfit = finalProfit;
 
   // 6. Công nợ khách hàng: nếu nhập số vào Khung Ghi Nợ thì lấy đúng số đó, để trống thì tự tính mặc định
   const customerPaid = Math.round(parseNum(o.customerPaid)) + extraShipPaid;
@@ -776,6 +944,11 @@ function calcOrderMetrics(o) {
     autoCollectCustomer,
     totalCollectCustomer,
     totalPayout,
+    autoProfit,
+    manualProfit,
+    manualProfitCount,
+    manualProfitEntries,
+    finalProfit,
     netProfit,
     customerPaid,
     autoCustomerDebt,
@@ -1127,6 +1300,8 @@ function computeBusinessPeriodSnapshot(periodInfo) {
     purchaseCount: st.purchaseCount,
     totalTrafficOrders: st.totalTrafficOrders,
     txCount: st.txCount,
+    autoNetProfit: st.autoNetProfit,
+    manualProfitTotal: st.manualProfitTotal || 0,
     netProfit: st.netProfit,
     shipCostTotal: st.shipCostTotal,
     shipChargeTotal: st.shipChargeTotal,
@@ -1373,6 +1548,7 @@ function calcPeriodFinancials(filterSpec = '') {
   let orderServiceFeeTotal = 0;
   let fxProfitTotal = 0;
   let orderExtraCostTotal = 0;
+  let manualProfitTotal = 0;
   let periodNewCustomerDebt = 0;
 
   orders.forEach(o => {
@@ -1391,6 +1567,7 @@ function calcPeriodFinancials(filterSpec = '') {
     orderServiceFeeTotal += m.serviceFee;
     fxProfitTotal += m.fxProfit;
     orderExtraCostTotal += m.extraCost;
+    manualProfitTotal += m.manualProfit;
     periodNewCustomerDebt += calcOrderDebtAsOf(o, asOfDate);
   });
 
@@ -1485,8 +1662,9 @@ function calcPeriodFinancials(filterSpec = '') {
   const totalServiceRevenue = orderServiceFeeTotal + txServiceIn;
   const totalPackProfit = packProfitTotal + txPackIn;
   const totalIncidentalExpense = orderExtraCostTotal + txOut;
-  // Lợi nhuận thực tế giữ nguyên công thức: KHÔNG biến tiền thu công nợ kỳ cũ / thu hộ thành lợi nhuận mới
-  const netProfit = shipProfitTotal + totalServiceRevenue + fxProfitTotal + totalPackProfit + txOtherIn - totalIncidentalExpense;
+  // Lợi nhuận thực tế: giữ nguyên công thức tự động + tổng lãi tự ghi của các đơn trong kỳ (lấy lợi nhuận cuối cùng từng đơn, không cộng trùng)
+  const autoNetProfit = shipProfitTotal + totalServiceRevenue + fxProfitTotal + totalPackProfit + txOtherIn - totalIncidentalExpense;
+  const netProfit = autoNetProfit + manualProfitTotal;
 
   return {
     orderCount: orders.length,
@@ -1516,6 +1694,8 @@ function calcPeriodFinancials(filterSpec = '') {
     packProfitTotal: totalPackProfit,
     totalServiceRevenue,
     fxProfitTotal,
+    manualProfitTotal,
+    autoNetProfit,
     txOtherIn,
     totalIncidentalExpense,
     netProfit
@@ -1555,7 +1735,7 @@ function renderCoreUiWidgets(chartStats, allStats, chartPeriodLabel, allPendingC
         <div>
           <div class="widget-val">${hideProfit ? `${chartStats.orderCount} Note đơn` : `${chartStats.netProfit > 0 ? '+' : ''}${money(chartStats.netProfit)} ₫`}</div>
           <div class="widget-label">${hideProfit ? `Note đơn (${esc(chartPeriodLabel)})` : `Lợi nhuận thực tế (${esc(chartPeriodLabel)})`}</div>
-          <div class="widget-sub">${hideProfit ? `Đóng gói kỹ trong kỳ: ${packCount} đơn` : `Cước +${shortMoney(chartStats.shipProfitTotal)} · DV +${shortMoney(chartStats.totalServiceRevenue)} · ĐG +${shortMoney(chartStats.packProfitTotal || 0)} · Tệ +${shortMoney(chartStats.fxProfitTotal)}`}</div>
+          <div class="widget-sub">${hideProfit ? `Đóng gói kỹ trong kỳ: ${packCount} đơn` : `Cước +${shortMoney(chartStats.shipProfitTotal)} · DV +${shortMoney(chartStats.totalServiceRevenue)} · ĐG +${shortMoney(chartStats.packProfitTotal || 0)} · Tệ +${shortMoney(chartStats.fxProfitTotal)}${(chartStats.manualProfitTotal || 0) > 0 ? ` · Tự ghi +${shortMoney(chartStats.manualProfitTotal)}` : ''}`}</div>
         </div>
         <span class="widget-scope-pill">${scopeTag}</span>
       </div>
@@ -1734,11 +1914,12 @@ function renderTrafficChartCard(s, periodLabel, filterSpec = null) {
   const profLine = smoothPath(profCoords);
   const outLine = smoothPath(outCoords);
 
-  const posSum = Math.max(0, s.shipProfitTotal) + Math.max(0, s.totalServiceRevenue) + Math.max(0, s.packProfitTotal || 0) + Math.max(0, s.fxProfitTotal);
+  const posSum = Math.max(0, s.shipProfitTotal) + Math.max(0, s.totalServiceRevenue) + Math.max(0, s.packProfitTotal || 0) + Math.max(0, s.fxProfitTotal) + Math.max(0, s.manualProfitTotal || 0);
   const pctShip = posSum > 0 ? Math.min(100, Math.round((Math.max(0, s.shipProfitTotal) / posSum) * 100)) : 0;
   const pctFee = posSum > 0 ? Math.min(100, Math.round((Math.max(0, s.totalServiceRevenue) / posSum) * 100)) : 0;
   const pctPack = posSum > 0 ? Math.min(100, Math.round((Math.max(0, s.packProfitTotal || 0) / posSum) * 100)) : 0;
   const pctFx = posSum > 0 ? Math.min(100, Math.round((Math.max(0, s.fxProfitTotal) / posSum) * 100)) : 0;
+  const pctManual = posSum > 0 ? Math.min(100, Math.round((Math.max(0, s.manualProfitTotal || 0) / posSum) * 100)) : 0;
   const collectRatio = s.totalBilledCustomer > 0 ? Math.min(100, Math.round((s.totalCollectedFromCustomer / s.totalBilledCustomer) * 100)) : (s.totalCollectedFromCustomer > 0 ? 100 : 0);
 
   return `<div class="traffic-card">
@@ -1814,6 +1995,11 @@ function renderTrafficChartCard(s, periodLabel, filterSpec = null) {
         <strong class="tf-val">${s.fxProfitTotal >= 0 ? '+' : ''}${money(s.fxProfitTotal)} ₫ (${pctFx}%)</strong>
         <div class="tf-bar"><span style="width:${pctFx}%;background:#20a8d8"></span></div>
       </div>
+      ${(s.manualProfitTotal || 0) > 0 ? `<div class="tf-col">
+        <span class="tf-label">Lãi tự ghi đơn hàng</span>
+        <strong class="tf-val">+${money(s.manualProfitTotal)} ₫ (${pctManual}%)</strong>
+        <div class="tf-bar"><span style="width:${pctManual}%;background:#14b8a6"></span></div>
+      </div>` : ''}
     </div>
   </div>`;
 }
@@ -1891,6 +2077,9 @@ function renderProfitDonutChart(s, periodText) {
     { label: 'Lãi dịch vụ đóng gói', val: Math.max(0, s.packProfitTotal || 0), color: '#f86c6b' },
     { label: 'Lãi chênh lệch tỷ giá tệ', val: Math.max(0, s.fxProfitTotal), color: '#f8cb00' }
   ];
+  if ((s.manualProfitTotal || 0) > 0) {
+    slices.push({ label: 'Lãi tự ghi đơn hàng', val: Math.max(0, s.manualProfitTotal), color: '#14b8a6' });
+  }
   if ((s.txOtherIn || 0) > 0) {
     slices.push({ label: 'Khoản thu khác', val: Math.max(0, s.txOtherIn), color: '#8b5cf6' });
   }
@@ -2050,7 +2239,8 @@ function renderOrderPipelineBar(filterSpec = null, periodLabel = '') {
     { label: 'Chờ xử lý / Thanh toán', stages: ['Mới tạo / Chờ xử lý', 'Chờ khách thanh toán'], color: '#f59e0b', filter: '__pipe_wait' },
     { label: 'Đang vận chuyển / Đã TT', stages: ['Đã thanh toán hộ', 'Đang vận chuyển'], color: '#3b82f6', filter: '__pipe_ship' },
     { label: 'Đã về kho VN', stages: ['Đã về kho VN'], color: '#8b5cf6', filter: '__pipe_vn' },
-    { label: 'Đã giao / Hoàn tất', stages: ['Đã giao khách', 'Hoàn tất / Đã tất toán'], color: '#10b981', filter: '__pipe_done' }
+    { label: 'Đã giao / Hoàn tất', stages: ['Đã giao khách', 'Hoàn tất / Đã tất toán'], color: '#10b981', filter: '__pipe_done' },
+    { label: 'Hoàn Gửi Lại TQ', stages: ['Hoàn Gửi Lại Trung Quốc'], color: '#9333ea', filter: 'Hoàn Gửi Lại Trung Quốc' }
   ].map(g => ({
     ...g,
     count: activeOrders.filter(o => g.stages.includes(o.status)).length
@@ -2655,6 +2845,12 @@ function updateTableResults() {
     if (countEl) countEl.textContent = `${data.filteredCount} / ${data.totalCount} khoản`;
     const sumEl = document.getElementById('debtsSummaryBar');
     if (sumEl) sumEl.outerHTML = data.summaryHtml;
+  } else if (view === 'profitnotes') {
+    const data = getProfitNotesViewData();
+    area.innerHTML = data.tableHtml;
+    if (countEl) countEl.textContent = `${data.filteredCount} / ${data.totalCount} khoản`;
+    const sumEl = document.getElementById('profitNotesSummaryBar');
+    if (sumEl) sumEl.outerHTML = data.summaryHtml;
   } else if (view === 'customers') {
     const data = getCustomersViewData();
     area.innerHTML = data.tableHtml;
@@ -2732,7 +2928,7 @@ function switchUserRole(role) {
   try {
     localStorage.setItem(ROLE_KEY, currentUserRole);
   } catch {}
-  if (currentUserRole === 'warehouse' && (view === 'finance' || view === 'ownerfinance')) {
+  if (currentUserRole === 'warehouse' && (view === 'finance' || view === 'ownerfinance' || view === 'profitnotes')) {
     view = 'shipments';
   }
   addAuditLog('Đổi phân quyền', 'Hệ thống', `Chuyển chế độ làm việc sang quyền: ${currentUserRole.toUpperCase()}`);
@@ -2855,6 +3051,13 @@ function render() {
     sideDebtBookEl.classList.toggle('hidden', openCustomerDebtsCount === 0);
   }
 
+  const sideProfitNoteEl = document.getElementById('sideProfitNoteCount');
+  if (sideProfitNoteEl) {
+    const mpCount = (db.manualProfits || []).length;
+    sideProfitNoteEl.textContent = mpCount;
+    sideProfitNoteEl.classList.toggle('hidden', mpCount === 0);
+  }
+
   const ownerFinCountEl = document.getElementById('ownerFinCount');
   if (ownerFinCountEl) {
     const ofCount = (db.ownerTransactions || []).length + (db.personalOrders || []).length;
@@ -2875,6 +3078,8 @@ function render() {
 
   const navFinanceBtn = document.getElementById('navFinanceBtn');
   if (navFinanceBtn) navFinanceBtn.classList.toggle('hidden', currentUserRole === 'warehouse');
+  const navProfitNotesBtn = document.getElementById('navProfitNotesBtn');
+  if (navProfitNotesBtn) navProfitNotesBtn.classList.toggle('hidden', currentUserRole === 'warehouse');
   const navOwnerFinanceBtn = document.getElementById('navOwnerFinanceBtn');
   if (navOwnerFinanceBtn) navOwnerFinanceBtn.classList.toggle('hidden', currentUserRole === 'warehouse');
   const sideFinanceBtn = document.getElementById('sideFinanceBtn');
@@ -2884,6 +3089,7 @@ function render() {
     overview: ['DAIRYCOW LOGISTICS · Dashboard Vận Hành', 'Hệ thống quản lý vận đơn ký gửi (WMS), dịch vụ đóng gói, sổ ghi nợ, dòng tiền và lợi nhuận thời gian thực.'],
     orders: ['Note đơn · Dịch vụ Đóng gói & Tính lãi', 'Quản lý đơn Xách tay / Thanh toán hộ / Ký gửi, tự động ghi nợ khi khách chưa trả đủ và tính lãi chi tiết.'],
     debts: ['Sổ Ghi Nợ · Tự Động Gom Nợ Đơn & Ghi Nợ Riêng', 'Tự động ghi nợ mọi đơn khách chưa thanh toán đủ + ghi khoản nợ lẻ riêng. Mọi khoản nợ vẫn hiển thị ở phần cuối như bình thường.'],
+    profitnotes: ['Tự Ghi Lãi Đơn Hàng · Bổ Sung & Lịch Sử Lãi Thực Tế', 'Ghi nhận nhiều khoản lãi bổ sung cho từng đơn hàng kèm lý do riêng (Lợi nhuận cuối cùng = Lợi nhuận tự động + Lãi tự ghi; không tự tạo thu/chi).'],
     incidentals: ['Quản lý Chi phí phát sinh & Lợi nhuận Đóng gói', 'Quản lý Cước ship phát sinh và 3 danh mục Đóng hộp gỗ, Đóng hộp carton, Chống sốc.'],
     finance: ['Thu chi, Công nợ & Báo cáo Lợi nhuận', 'Theo dõi minh bạch dòng tiền theo Ngày / Tháng / Năm, lãi dịch vụ đóng gói và lịch sử chỉnh sửa.'],
     ownerfinance: ['Quản lý Tài chính Cá nhân & Vốn Chủ Sở Hữu', 'Tách biệt tiền kinh doanh và tiền cá nhân · Theo dõi bổ sung vốn, rút tiền, chi tiêu riêng, đơn hàng cá nhân và chuyển khoản nội bộ.'],
@@ -2896,6 +3102,7 @@ function render() {
     overview: 'Dashboard',
     orders: 'Note đơn & Đóng gói',
     debts: 'Sổ Ghi Nợ',
+    profitnotes: 'Tự Ghi Lãi Đơn Hàng',
     incidentals: 'Chi phí phát sinh',
     finance: 'Thu chi & Báo cáo',
     ownerfinance: 'Tài chính cá nhân',
@@ -2913,12 +3120,14 @@ function render() {
   if (view === 'overview') {
     actionsEl.innerHTML = `
       <button type="button" class="btn" onclick="openNew('debtnote')">📝 Ghi nợ riêng</button>
+      ${currentUserRole !== 'warehouse' ? `<button type="button" class="btn" onclick="openNew('profitnote')">💰 Tự ghi lãi đơn</button>` : ''}
       <button type="button" class="btn" onclick="openNew('shipment')">＋ Đơn ký gửi</button>
       <button id="addBtn" type="button" class="btn primary" onclick="openNew('order')">＋ Tạo Note đơn mới</button>
     `;
   } else if (view === 'orders') {
     actionsEl.innerHTML = `
       <button type="button" class="btn" onclick="openNew('debtnote')">📝 Ghi nợ riêng</button>
+      ${currentUserRole !== 'warehouse' ? `<button type="button" class="btn" onclick="openNew('profitnote')">💰 Tự ghi lãi đơn</button>` : ''}
       <button type="button" class="btn" onclick="openNew('extraship')">＋ Cước ship phát sinh</button>
       <button id="addBtn" type="button" class="btn primary" onclick="openNew('order')">＋ Tạo Note đơn mới</button>
     `;
@@ -2926,6 +3135,11 @@ function render() {
     actionsEl.innerHTML = `
       <button type="button" class="btn" onclick="openNew('order')">＋ Tạo Note đơn</button>
       <button id="addBtn" type="button" class="btn primary" onclick="openNew('debtnote')">＋ Ghi khoản nợ riêng</button>
+    `;
+  } else if (view === 'profitnotes') {
+    actionsEl.innerHTML = `
+      <button type="button" class="btn" onclick="setView('orders',document.querySelector('[data-view=orders]'))">🧮 Bảng Note đơn</button>
+      <button id="addBtn" type="button" class="btn primary" onclick="openNew('profitnote')">＋ Tự ghi lãi đơn hàng</button>
     `;
   } else if (view === 'incidentals') {
     if (incTab === 'extraship') {
@@ -2961,6 +3175,7 @@ function render() {
     view === 'overview' ? overviewPage() :
     view === 'orders' ? ordersPage() :
     view === 'debts' ? debtsPage() :
+    view === 'profitnotes' ? profitNotesPage() :
     view === 'incidentals' ? incidentalsPage() :
     view === 'finance' ? financePage() :
     view === 'ownerfinance' ? (typeof OwnerFinance !== 'undefined' ? OwnerFinance.renderPage() : '') :
@@ -3277,7 +3492,7 @@ function copyCustomerDebtZalo(custKey) {
 
 function exportOrdersCsv() {
   const rows = [
-    ['Ngày đơn', 'Mã KH', 'Khách hàng', 'SĐT', 'Line', 'App/Sàn', 'Loại hàng', 'Mặt hàng', 'Số kiện', 'Mã VĐ', 'Giá hàng VND', 'Phí DV', 'Cước gốc kho', 'Cước thu khách', 'Vốn đóng gói', 'Thu đóng gói', 'Cước ship PS', 'Tổng phải thu', 'Khách đã trả', 'Khách còn nợ', 'Lợi nhuận thực tế', 'Trạng thái']
+    ['Ngày đơn', 'Mã KH', 'Khách hàng', 'SĐT', 'Line', 'App/Sàn', 'Loại hàng', 'Mặt hàng', 'Số kiện', 'Mã VĐ', 'Giá hàng VND', 'Phí DV', 'Cước gốc kho', 'Cước thu khách', 'Vốn đóng gói', 'Thu đóng gói', 'Cước ship PS', 'Tổng phải thu', 'Khách đã trả', 'Khách còn nợ', 'Lợi nhuận tự động', 'Tổng lãi tự ghi', 'Lợi nhuận cuối cùng', 'Trạng thái']
   ];
   (db.orderNotes || []).forEach(o => {
     const m = calcOrderMetrics(o);
@@ -3285,7 +3500,7 @@ function exportOrdersCsv() {
       o.date || '', o.code || '', o.customer || '', o.phone || '', o.lineType || '',
       normalizePlatformName(o.platform || ''), o.goodsType || '', o.product || '', o.packages || 1, o.waybill || '',
       m.finalGoodsVnd, m.serviceFee, m.shipCost, m.shipCharge, m.packCost, m.packCharge, m.extraShipTotal,
-      m.totalCollectCustomer, m.customerPaid, m.customerDebt, m.netProfit, o.status || ''
+      m.totalCollectCustomer, m.customerPaid, m.customerDebt, m.autoProfit, m.manualProfit, m.finalProfit, o.status || ''
     ]);
   });
   const csv = '\uFEFF' + rows.map(r => r.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')).join('\r\n');
@@ -3326,11 +3541,12 @@ function getOrdersViewData() {
 
   const rows = filtered.map(o => {
     const m = calcOrderMetrics(o);
-    const posTotal = Math.max(1, Math.max(0, m.shipProfit) + Math.max(0, m.serviceFee) + Math.max(0, m.packProfit) + Math.max(0, m.fxProfit));
+    const posTotal = Math.max(1, Math.max(0, m.shipProfit) + Math.max(0, m.serviceFee) + Math.max(0, m.packProfit) + Math.max(0, m.fxProfit) + Math.max(0, m.manualProfit));
     const wShip = Math.round((Math.max(0, m.shipProfit) / posTotal) * 100);
     const wFee = Math.round((Math.max(0, m.serviceFee) / posTotal) * 100);
     const wPack = Math.round((Math.max(0, m.packProfit) / posTotal) * 100);
-    const wFx = Math.max(0, 100 - wShip - wFee - wPack);
+    const wFx = Math.round((Math.max(0, m.fxProfit) / posTotal) * 100);
+    const wManual = Math.max(0, 100 - wShip - wFee - wPack - wFx);
     const pItems = Array.isArray(o.packagingItems) ? o.packagingItems : [];
     const hasPack = pItems.length > 0 || (o.packagingType && o.packagingType !== 'Tiêu chuẩn (Miễn phí)') || m.packCharge > 0 || m.packCost > 0;
     const packSummaryText = pItems.length > 0
@@ -3371,15 +3587,20 @@ function getOrdersViewData() {
         ${o.debtNoteText ? `<div class="subline" style="color:#be123c;margin-top:3px">📒 ${esc(o.debtNoteText)}</div>` : ''}
       </td>
       <td data-label="Lợi nhuận thực tế">
-        <div class="profit-num ${m.netProfit >= 0 ? 'income-color' : 'expense-color'}">${m.netProfit >= 0 ? '+' : ''}${money(m.netProfit)} ₫</div>
-        <div class="mini-profit-bar" title="Xanh dương: Lãi cước · Xanh lá: Phí DV · Đỏ cam: Lãi đóng gói · Vàng: Lãi tệ">
+        <div class="profit-num ${m.finalProfit >= 0 ? 'income-color' : 'expense-color'}" title="Lợi nhuận cuối cùng = Lợi nhuận tự động + Lãi tự ghi">${m.finalProfit >= 0 ? '+' : ''}${money(m.finalProfit)} ₫</div>
+        <div class="profit-breakdown-pills">
+          <span class="profit-tier-pill auto" title="Lợi nhuận hệ thống tính tự động">Tự động: ${m.autoProfit >= 0 ? '+' : ''}${money(m.autoProfit)} ₫</span>
+          ${m.manualProfitCount > 0 ? `<span class="profit-tier-pill manual" title="${esc(m.manualProfitEntries.map(x => `${formatRecordedAtDisplay(x.recordedAt)}: +${money(x.amount)}đ (${x.reason})`).join(' | '))}">💰 Tự ghi (${m.manualProfitCount}): +${money(m.manualProfit)} ₫</span>` : ''}
+        </div>
+        <div class="mini-profit-bar" title="Xanh dương: Lãi cước · Xanh lá: Phí DV · Đỏ cam: Lãi đóng gói · Vàng: Lãi tệ · Xanh ngọc: Lãi tự ghi">
           <span style="width:${wShip}%;background:#20a8d8"></span>
           <span style="width:${wFee}%;background:#4dbd74"></span>
           <span style="width:${wPack}%;background:#f86c6b"></span>
           <span style="width:${wFx}%;background:#f8cb00"></span>
+          ${m.manualProfit > 0 ? `<span style="width:${wManual}%;background:#14b8a6"></span>` : ''}
         </div>
         <div class="subline">
-          Cước ${m.shipProfit >= 0 ? '+' : ''}${shortMoney(m.shipProfit)} · DV +${shortMoney(m.serviceFee)}${o.serviceFeePct ? ` (${numFmt(o.serviceFeePct)}%)` : ''}${m.packProfit ? ` · ĐG ${m.packProfit >= 0 ? '+' : ''}${shortMoney(m.packProfit)}` : ''}${m.fxProfit ? ` · Tệ +${shortMoney(m.fxProfit)}` : ''}${m.extraCost ? ` · Chi −${shortMoney(m.extraCost)}` : ''}
+          Cước ${m.shipProfit >= 0 ? '+' : ''}${shortMoney(m.shipProfit)} · DV +${shortMoney(m.serviceFee)}${o.serviceFeePct ? ` (${numFmt(o.serviceFeePct)}%)` : ''}${m.packProfit ? ` · ĐG ${m.packProfit >= 0 ? '+' : ''}${shortMoney(m.packProfit)}` : ''}${m.fxProfit ? ` · Tệ +${shortMoney(m.fxProfit)}` : ''}${m.manualProfit ? ` · Tự ghi +${shortMoney(m.manualProfit)}` : ''}${m.extraCost ? ` · Chi −${shortMoney(m.extraCost)}` : ''}
         </div>
       </td>
       <td data-label="Trạng thái & Thao tác">
@@ -3390,6 +3611,7 @@ function getOrdersViewData() {
           <div class="row-actions" style="margin-top:2px">
             ${m.customerDebt > 0 ? `<button type="button" class="iconbtn primary-tint" onclick="settleOrderDebt('${o.id}','customer')">Thu đủ</button>` : ''}
             ${m.warehouseDebt > 0 ? `<button type="button" class="iconbtn" onclick="settleOrderDebt('${o.id}','warehouse')">Đã trả cước kho</button>` : ''}
+            ${o.status !== 'Đã hủy' && currentUserRole !== 'warehouse' ? `<button type="button" class="iconbtn" onclick="openNew('profitnote',{orderId:'${o.id}'})" title="Ghi thêm khoản lãi tự ghi cho đơn này">💰 Tự ghi lãi</button>` : ''}
             <button type="button" class="iconbtn" onclick="copyOrderBillZalo('${o.id}')" title="Sao chép chi tiết đơn gửi Zalo cho khách">📋 Báo khách</button>
             <button type="button" class="iconbtn" onclick="editRecord('order','${o.id}')">Sửa</button>
             <button type="button" class="iconbtn danger-tint" onclick="deleteItemDirect('order','${o.id}')">Xóa</button>
@@ -3399,7 +3621,7 @@ function getOrdersViewData() {
     </tr>`;
   }).join('');
 
-  let sumPkgs = 0, sumCollect = 0, sumPaid = 0, sumDebt = 0, sumProfit = 0;
+  let sumPkgs = 0, sumCollect = 0, sumPaid = 0, sumDebt = 0, sumProfit = 0, sumAutoProfit = 0, sumManualProfit = 0;
   filtered.forEach(o => {
     if (o.status === 'Đã hủy') return;
     const m = calcOrderMetrics(o);
@@ -3407,7 +3629,9 @@ function getOrdersViewData() {
     sumCollect += m.totalCollectCustomer;
     sumPaid += m.customerPaid;
     sumDebt += m.customerDebt;
-    sumProfit += m.netProfit;
+    sumAutoProfit += m.autoProfit;
+    sumManualProfit += m.manualProfit;
+    sumProfit += m.finalProfit;
   });
 
   const hideProfit = currentUserRole === 'warehouse';
@@ -3416,7 +3640,7 @@ function getOrdersViewData() {
     <div class="osb-item"><span>Tổng phải thu</span><b>${money(sumCollect)} ₫</b></div>
     <div class="osb-item"><span>Khách đã trả</span><b class="income-color">${money(sumPaid)} ₫</b></div>
     <div class="osb-item"><span>Khách còn nợ</span><b class="${sumDebt > 0 ? 'expense-color' : 'income-color'}">${money(sumDebt)} ₫</b></div>
-    ${!hideProfit ? `<div class="osb-item"><span>Tổng lãi ròng</span><b class="${sumProfit >= 0 ? 'income-color' : 'expense-color'}">${sumProfit >= 0 ? '+' : ''}${money(sumProfit)} ₫</b></div>` : ''}
+    ${!hideProfit ? `<div class="osb-item"><span>Tổng lãi cuối${sumManualProfit > 0 ? ` (Tự ghi +${shortMoney(sumManualProfit)})` : ''}</span><b class="${sumProfit >= 0 ? 'income-color' : 'expense-color'}">${sumProfit >= 0 ? '+' : ''}${money(sumProfit)} ₫</b></div>` : ''}
   </div>`;
 
   const headers = '<th>Khách & Kiện hàng</th><th>Giá trị hàng, Cước & Đóng gói</th><th>Phải thu & Công nợ</th><th>Lợi nhuận thực tế</th><th>Trạng thái, Ghi chú & Thao tác</th>';
@@ -3455,6 +3679,7 @@ function ordersPage() {
   const tthCount = all.filter(x => x.lineType === 'Thanh toán hộ').length;
   const kgCount = all.filter(x => x.lineType === 'Ký gửi kho').length;
   const packCount = all.filter(x => (Array.isArray(x.packagingItems) && x.packagingItems.length > 0) || parseNum(x.packCharge) > 0 || (x.packagingType && x.packagingType !== 'Tiêu chuẩn (Miễn phí)')).length;
+  const returnCnCount = all.filter(x => x.status === 'Hoàn Gửi Lại Trung Quốc').length;
   const debtCount = all.filter(x => {
     if (x.status === 'Đã hủy') return false;
     const m = calcOrderMetrics(x);
@@ -3464,13 +3689,14 @@ function ordersPage() {
   const hasFilter = Boolean(query || window.statusFilter || window.platformFilter || window.ordersPeriodOnly);
 
   return `<div class="section-stack">
-    <div class="stage-strip" aria-label="Lọc nhanh theo Line, Đóng gói và Công nợ">
+    <div class="stage-strip" aria-label="Lọc nhanh theo Line, Đóng gói, Trạng thái và Công nợ">
       <button type="button" class="chip ${window.statusFilter === '' && !window.ordersPeriodOnly ? 'active' : ''}" onclick="window.ordersPeriodOnly=false;setFilter('')">Tất cả đơn <span class="chip-count">${all.length}</span></button>
       <button type="button" class="chip ${window.ordersPeriodOnly ? 'active' : ''}" onclick="window.ordersPeriodOnly=!window.ordersPeriodOnly;render()">📅 Riêng ${esc(activeBp.shortLabel)} <span class="chip-count">${periodCount}</span></button>
       <button type="button" class="chip ${window.statusFilter === '__line_Xách tay' ? 'active' : ''}" onclick="setFilter('__line_Xách tay')">✈️ Xách tay <span class="chip-count">${xtCount}</span></button>
       <button type="button" class="chip ${window.statusFilter === '__line_Thanh toán hộ' ? 'active' : ''}" onclick="setFilter('__line_Thanh toán hộ')">💴 Thanh toán hộ <span class="chip-count">${tthCount}</span></button>
       <button type="button" class="chip ${window.statusFilter === '__line_Ký gửi kho' ? 'active' : ''}" onclick="setFilter('__line_Ký gửi kho')">📦 Ký gửi kho <span class="chip-count">${kgCount}</span></button>
       <button type="button" class="chip ${window.statusFilter === '__pack' ? 'active' : ''}" onclick="setFilter('__pack')">🪵 Dịch vụ đóng gói <span class="chip-count">${packCount}</span></button>
+      <button type="button" class="chip ${window.statusFilter === 'Hoàn Gửi Lại Trung Quốc' ? 'active' : ''}" onclick="setFilter('Hoàn Gửi Lại Trung Quốc')">↩️ Hoàn Gửi Lại TQ <span class="chip-count">${returnCnCount}</span></button>
       <button type="button" class="chip ${window.statusFilter === '__debt' ? 'active' : ''}" onclick="setFilter('__debt')">⚠️ Còn công nợ <span class="chip-count">${debtCount}</span></button>
     </div>
 
@@ -3480,7 +3706,7 @@ function ordersPage() {
       <div class="panel-head">
         <div>
           <div class="panel-title">Danh sách Note đơn · Dịch vụ Đóng gói & Minh bạch lãi lỗ</div>
-          <div class="panel-sub">Thanh màu dưới số lãi thể hiện tỷ lệ: <b style="color:#20a8d8">Lãi cước</b> · <b style="color:#4dbd74">Phí dịch vụ</b> · <b style="color:#f86c6b">Lãi đóng gói</b> · <b style="color:#d97706">Lãi tỷ giá tệ</b></div>
+          <div class="panel-sub">Thanh màu dưới số lãi thể hiện tỷ lệ: <b style="color:#20a8d8">Lãi cước</b> · <b style="color:#4dbd74">Phí dịch vụ</b> · <b style="color:#f86c6b">Lãi đóng gói</b> · <b style="color:#d97706">Lãi tỷ giá tệ</b> · <b style="color:#0d9488">Lãi tự ghi</b></div>
         </div>
         <div class="row-actions">
           <button type="button" class="btn small" onclick="exportOrdersCsv()" title="Xuất bảng Excel (.csv) chuẩn tiếng Việt">📊 Xuất Excel</button>
@@ -4154,7 +4380,8 @@ function buildAiInsights(s, filterSpec = null) {
     { name: 'Lãi phí vận chuyển', val: s.shipProfitTotal },
     { name: 'Doanh thu phí dịch vụ', val: s.totalServiceRevenue },
     { name: 'Lãi dịch vụ đóng gói', val: s.packProfitTotal || 0 },
-    { name: 'Chênh lệch tỷ giá tệ', val: s.fxProfitTotal }
+    { name: 'Chênh lệch tỷ giá tệ', val: s.fxProfitTotal },
+    { name: 'Lãi tự ghi đơn hàng', val: s.manualProfitTotal || 0 }
   ].sort((a, b) => b.val - a.val);
 
   if (sources[0].val > 0) {
@@ -4348,7 +4575,7 @@ function renderBusinessPeriodsTab(topToolbar) {
         <div class="cash-card">
           <span class="cash-label">Lợi nhuận thực tế của kỳ</span>
           <strong class="cash-val ${(detailStats.netProfit || 0) >= 0 ? 'income-color' : 'expense-color'}">${(detailStats.netProfit || 0) >= 0 ? '+' : ''}${money(detailStats.netProfit || 0)} ₫</strong>
-          <span class="cash-sub">Cước +${shortMoney(detailStats.shipProfitTotal || 0)} · DV +${shortMoney(detailStats.totalServiceRevenue || 0)} · ĐG +${shortMoney(detailStats.packProfitTotal || 0)} · Tệ +${shortMoney(detailStats.fxProfitTotal || 0)}</span>
+          <span class="cash-sub">Cước +${shortMoney(detailStats.shipProfitTotal || 0)} · DV +${shortMoney(detailStats.totalServiceRevenue || 0)} · ĐG +${shortMoney(detailStats.packProfitTotal || 0)} · Tệ +${shortMoney(detailStats.fxProfitTotal || 0)}${(detailStats.manualProfitTotal || 0) > 0 ? ` · Tự ghi +${shortMoney(detailStats.manualProfitTotal)}` : ''}</span>
         </div>
         <div class="cash-card">
           <span class="cash-label">${isDetailClosed ? `Công nợ chốt cuối kỳ (${dateText(detailObj.endDate)})` : 'Tổng công nợ còn phải thu'}</span>
@@ -4489,7 +4716,7 @@ function financePage() {
         <div class="cash-card profit-highlight">
           <span class="cash-label">6. LỢI NHUẬN THỰC TẾ (${esc(getPeriodLabel(filterSpec))})</span>
           <strong class="cash-val ${s.netProfit >= 0 ? 'income-color' : 'expense-color'}">${s.netProfit >= 0 ? '+' : ''}${money(s.netProfit)} ₫</strong>
-          <span class="cash-sub">= Lãi cước + Phí DV + Lãi ĐG + Lãi tệ${s.txOtherIn > 0 ? ' + Thu khác' : ''} − Chi phí phát sinh</span>
+          <span class="cash-sub">= Lãi cước + Phí DV + Lãi ĐG + Lãi tệ${(s.manualProfitTotal || 0) > 0 ? ` + Tự ghi (+${shortMoney(s.manualProfitTotal)})` : ''}${s.txOtherIn > 0 ? ' + Thu khác' : ''} − Chi phí phát sinh</span>
         </div>
       </div>
 
@@ -5577,6 +5804,475 @@ function updateDebtNoteCalcPreview() {
 }
 
 // ============================================================================
+// TRANG RIÊNG: TỰ GHI LÃI ĐƠN HÀNG (THIẾT KẾ TƯƠNG TỰ SỔ GHI NỢ)
+// ============================================================================
+function getProfitNotesViewData() {
+  const q = query.toLowerCase();
+  const activeBp = getSelectedBusinessPeriod();
+  const orderMap = new Map((db.orderNotes || []).map(o => [o.id, o]));
+  const allEntries = (db.manualProfits || [])
+    .filter(mp => {
+      if (!mp || !mp.id) return false;
+      const ord = orderMap.get(mp.orderId);
+      return !ord || ord.status !== 'Đã hủy';
+    })
+    .map(mp => {
+      const ord = orderMap.get(mp.orderId) || null;
+      const m = ord ? calcOrderMetrics(ord) : null;
+      return {
+        ...mp,
+        order: ord,
+        orderCode: ord?.code || mp.orderCode || '',
+        customer: ord?.customer || mp.customer || '',
+        product: ord?.product || ord?.goodsType || mp.product || '',
+        orderDate: ord?.date || mp.date || '',
+        orderStatus: ord?.status || '',
+        autoProfit: m ? m.autoProfit : 0,
+        orderManualProfit: m ? m.manualProfit : Math.round(parseNum(mp.amount)),
+        orderFinalProfit: m ? m.finalProfit : Math.round(parseNum(mp.amount)),
+        orderManualCount: m ? m.manualProfitCount : 1
+      };
+    })
+    .sort((a, b) =>
+      String(b.recordedAt || '').localeCompare(String(a.recordedAt || '')) || (Number(b.updatedAtMs) || 0) - (Number(a.updatedAtMs) || 0)
+    );
+
+  const filtered = allEntries.filter(e => {
+    if (window.statusFilter === '__mp_period') {
+      if (!matchesDateFilter(e.orderDate || e.date, { startDate: activeBp.startDate, endDate: activeBp.endDate })) return false;
+    } else if (window.statusFilter && window.statusFilter.startsWith('__mp_ord_')) {
+      if (e.orderId !== window.statusFilter.replace('__mp_ord_', '')) return false;
+    }
+    const text = `${e.customer} ${e.orderCode} ${e.product} ${e.reason} ${e.recordedAtDisplay || ''} ${e.orderStatus}`.toLowerCase();
+    return !q || text.includes(q);
+  });
+
+  const rows = filtered.map(e => `<tr>
+    <td data-label="Thời gian ghi nhận">
+      <div><b>${esc(formatRecordedAtDisplay(e.recordedAt))}</b></div>
+      <div class="subline">Ngày đơn: ${dateText(e.orderDate)}</div>
+    </td>
+    <td data-label="Đơn hàng áp dụng">
+      <div class="customer">
+        <div class="mini-avatar">${avatar(e.customer || 'ĐH')}</div>
+        <div>
+          <div class="person">${esc(e.customer || 'Đơn hàng')} <span class="code">${esc(e.orderCode || e.orderId)}</span></div>
+          <div class="subline">${esc(e.product || 'Note đơn')}${e.orderStatus ? ` · <span class="status ${statusClass(e.orderStatus)}">${esc(e.orderStatus)}</span>` : ''}</div>
+        </div>
+      </div>
+    </td>
+    <td data-label="Ghi chú / Lý do tự ghi lãi">
+      <div style="font-weight:700;color:var(--ink)">${esc(e.reason)}</div>
+      <div class="subline">Bổ sung lãi đơn (không tạo thu/chi)</div>
+    </td>
+    <td data-label="Lãi tự ghi (Khoản này)">
+      <b class="income-color" style="font-size:14px">+${money(e.amount)} ₫</b>
+    </td>
+    <td data-label="Lợi nhuận đơn (Tự động / Tự ghi / Cuối)">
+      <div class="profit-breakdown-pills" style="margin-top:0">
+        <span class="profit-tier-pill auto">Tự động: ${e.autoProfit >= 0 ? '+' : ''}${money(e.autoProfit)} ₫</span>
+        <span class="profit-tier-pill manual">Tự ghi (${e.orderManualCount}): +${money(e.orderManualProfit)} ₫</span>
+      </div>
+      <div class="subline" style="margin-top:3px">Cuối cùng: <b class="${e.orderFinalProfit >= 0 ? 'income-color' : 'expense-color'}">${e.orderFinalProfit >= 0 ? '+' : ''}${money(e.orderFinalProfit)} ₫</b></div>
+    </td>
+    <td data-label="Thao tác">
+      <div class="row-actions">
+        ${e.order ? `<button type="button" class="iconbtn" onclick="editRecord('order','${e.orderId}')">Xem đơn</button>` : ''}
+        <button type="button" class="iconbtn primary-tint" onclick="editRecord('profitnote','${e.id}')">Sửa</button>
+        <button type="button" class="iconbtn danger-tint" onclick="deleteManualProfitEntry('${e.id}')">Xóa</button>
+      </div>
+    </td>
+  </tr>`).join('');
+
+  const sumFilteredAmt = filtered.reduce((s, e) => s + Math.round(parseNum(e.amount)), 0);
+  const uniqueOrderIds = new Set(filtered.map(e => e.orderId).filter(Boolean));
+  const summaryHtml = `<div class="orders-summary-bar" id="profitNotesSummaryBar">
+    <div class="osb-item"><span>Đang hiển thị</span><b>${filtered.length} lần ghi (${uniqueOrderIds.size} đơn)</b></div>
+    <div class="osb-item"><span>Tổng lãi tự ghi đang lọc</span><b class="income-color">+${money(sumFilteredAmt)} ₫</b></div>
+    <div class="osb-item"><span>Nguyên tắc hạch toán</span><b>Không ghi đè lãi tự động · Không tạo thu/chi</b></div>
+  </div>`;
+
+  const headers = '<th>Thời gian ghi nhận</th><th>Đơn hàng áp dụng</th><th>Ghi chú / Lý do tự ghi lãi</th><th>Lãi tự ghi</th><th>Lợi nhuận đơn (Tự động / Tự ghi / Cuối)</th><th>Thao tác</th>';
+  const hasFilter = Boolean(query || window.statusFilter);
+  const tableHtml = `<table><thead><tr>${headers}</tr></thead><tbody>${rows}</tbody></table>` +
+    (rows ? '' : `<div class="empty">
+      <div class="empty-ico">${hasFilter ? '🔎' : '💰'}</div>
+      <strong>${hasFilter ? 'Không tìm thấy khoản tự ghi lãi phù hợp' : 'Chưa có khoản Tự Ghi Lãi Đơn Hàng nào'}</strong>
+      <p>${hasFilter ? 'Thử đổi từ khóa hoặc đặt lại bộ lọc.' : 'Bấm "＋ Tự ghi lãi đơn hàng" để ghi thêm khoản lãi bổ sung cho bất kỳ đơn hàng nào (hỗ trợ ghi nhiều lần, mỗi lần ghi chú riêng).'}</p>
+      <div class="row-actions" style="justify-content:center">
+        ${hasFilter
+          ? `<button type="button" class="btn small" onclick="clearFilters()">Xóa bộ lọc</button>`
+          : `<button type="button" class="btn small primary" onclick="openNew('profitnote')">＋ Tự ghi lãi đơn hàng</button>`}
+      </div>
+    </div>`);
+
+  return { allEntries, totalCount: allEntries.length, filteredCount: filtered.length, tableHtml, summaryHtml };
+}
+
+function exportProfitNotesCsv() {
+  const data = getProfitNotesViewData();
+  const rows = [
+    ['Thời gian ghi nhận', 'Mã đơn', 'Khách hàng', 'Mặt hàng', 'Trạng thái đơn', 'Số tiền lãi tự ghi (VND)', 'Ghi chú / Lý do', 'Lợi nhuận tự động đơn', 'Tổng lãi tự ghi đơn', 'Lợi nhuận cuối cùng đơn']
+  ];
+  data.allEntries.forEach(e => {
+    rows.push([
+      formatRecordedAtDisplay(e.recordedAt), e.orderCode, e.customer, e.product, e.orderStatus,
+      Math.round(parseNum(e.amount)), e.reason || '', e.autoProfit, e.orderManualProfit, e.orderFinalProfit
+    ]);
+  });
+  const csv = '\uFEFF' + rows.map(r => r.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')).join('\r\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `dairycow-tu-ghi-lai-${dateKey()}.csv`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 500);
+  toast('📊 Đã xuất file Excel (.csv) lịch sử Tự Ghi Lãi Đơn Hàng');
+}
+
+function profitNotesPage() {
+  if (currentUserRole === 'warehouse') {
+    return `<div class="panel"><div class="empty"><strong>Chế độ Kho WMS không hiển thị mục lợi nhuận.</strong></div></div>`;
+  }
+  const data = getProfitNotesViewData();
+  const activeBp = getSelectedBusinessPeriod();
+  const periodEntries = data.allEntries.filter(e => matchesDateFilter(e.orderDate || e.date, { startDate: activeBp.startDate, endDate: activeBp.endDate }));
+
+  const orderGroupMap = new Map();
+  data.allEntries.forEach(e => {
+    if (!e.orderId) return;
+    let cur = orderGroupMap.get(e.orderId);
+    if (!cur) {
+      cur = {
+        orderId: e.orderId,
+        orderCode: e.orderCode,
+        customer: e.customer,
+        product: e.product,
+        orderDate: e.orderDate,
+        orderStatus: e.orderStatus,
+        autoProfit: e.autoProfit,
+        manualProfit: 0,
+        finalProfit: e.orderFinalProfit,
+        entries: []
+      };
+      orderGroupMap.set(e.orderId, cur);
+    }
+    cur.manualProfit += Math.round(parseNum(e.amount));
+    cur.finalProfit = cur.autoProfit + cur.manualProfit;
+    cur.entries.push(e);
+  });
+  const orderGroups = [...orderGroupMap.values()].sort((a, b) => b.manualProfit - a.manualProfit);
+
+  const totalManualAll = data.allEntries.reduce((s, e) => s + Math.round(parseNum(e.amount)), 0);
+  const totalAutoOfTagged = orderGroups.reduce((s, g) => s + g.autoProfit, 0);
+  const totalFinalOfTagged = orderGroups.reduce((s, g) => s + g.finalProfit, 0);
+  const hasFilter = Boolean(query || window.statusFilter);
+  const activeOrderChoices = (db.orderNotes || []).filter(o => o.status !== 'Đã hủy');
+
+  return `<div class="section-stack">
+    <div class="cashflow-grid">
+      <div class="cash-card profit-highlight" style="cursor:pointer" onclick="setFilter('')">
+        <span class="cash-label">💰 1. TỔNG LÃI TỰ GHI ĐƠN HÀNG (${data.allEntries.length} lần ghi)</span>
+        <strong class="cash-val income-color">+${money(totalManualAll)} ₫</strong>
+        <span class="cash-sub">Áp dụng trên ${orderGroups.length} đơn hàng · Cộng bổ sung vào lợi nhuận cuối cùng, không tạo thu/chi</span>
+      </div>
+      <div class="cash-card">
+        <span class="cash-label">🤖 2. Lợi nhuận tự động (${orderGroups.length} đơn có tự ghi lãi)</span>
+        <strong class="cash-val blue-color">${totalAutoOfTagged >= 0 ? '+' : ''}${money(totalAutoOfTagged)} ₫</strong>
+        <span class="cash-sub">Giữ nguyên 100% công thức tự động của hệ thống (không bị ghi đè)</span>
+      </div>
+      <div class="cash-card">
+        <span class="cash-label">📈 3. Tổng lợi nhuận cuối cùng (${orderGroups.length} đơn)</span>
+        <strong class="cash-val ${totalFinalOfTagged >= 0 ? 'income-color' : 'expense-color'}">${totalFinalOfTagged >= 0 ? '+' : ''}${money(totalFinalOfTagged)} ₫</strong>
+        <span class="cash-sub">= Lợi nhuận tự động (${money(totalAutoOfTagged)} ₫) + Lãi tự ghi (+${money(totalManualAll)} ₫)</span>
+      </div>
+    </div>
+
+    <div class="stage-strip" aria-label="Lọc nhanh Tự Ghi Lãi Đơn Hàng">
+      <button type="button" class="chip ${window.statusFilter === '' ? 'active' : ''}" onclick="setFilter('')">💰 Tất cả lịch sử <span class="chip-count">${data.allEntries.length}</span></button>
+      <button type="button" class="chip ${window.statusFilter === '__mp_period' ? 'active' : ''}" onclick="setFilter('__mp_period')">📅 Riêng ${esc(activeBp.shortLabel)} <span class="chip-count">${periodEntries.length}</span></button>
+    </div>
+
+    ${data.summaryHtml}
+
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">📜 Lịch sử các lần Tự Ghi Lãi Đơn Hàng</div>
+          <div class="panel-sub">Cho phép ghi nhiều khoản lãi bổ sung trên cùng 1 đơn hàng, sửa hoặc xóa bất kỳ lúc nào (tự động cập nhật lại lợi nhuận toàn hệ thống)</div>
+        </div>
+        <div class="row-actions">
+          <button type="button" class="btn small" onclick="exportProfitNotesCsv()">📊 Xuất Excel</button>
+          <button type="button" class="btn small primary" onclick="openNew('profitnote')">＋ Tự ghi lãi đơn hàng</button>
+          <span class="result-count" id="resultCount">${data.filteredCount} / ${data.totalCount} khoản</span>
+        </div>
+      </div>
+      <div class="filters">
+        <div class="search">
+          <span class="search-ico" aria-hidden="true">⌕</span>
+          <input id="searchInput" class="field" placeholder="Tìm mã đơn, tên khách hàng, mặt hàng, lý do tự ghi lãi…" value="${esc(query)}" oninput="handleSearch(this)">
+          <button type="button" id="searchClearBtn" class="search-clear ${query ? '' : 'hidden'}" onclick="clearSearchInput()" title="Xóa từ khóa">×</button>
+        </div>
+        <select class="select" aria-label="Lọc theo đơn hàng" onchange="setFilter(this.value)">
+          <option value="">Tất cả đơn hàng</option>
+          ${activeOrderChoices.map(ord => `<option value="__mp_ord_${esc(ord.id)}" ${window.statusFilter === `__mp_ord_${ord.id}` ? 'selected' : ''}>${esc(ord.code || ord.id)} · ${esc(ord.customer)} (${esc(ord.product || ord.goodsType)})</option>`).join('')}
+        </select>
+        <button type="button" id="resetFilterBtn" class="btn subtle small ${hasFilter ? '' : 'hidden'}" onclick="clearFilters()">Đặt lại lọc</button>
+      </div>
+      <div class="table-wrap" id="tableArea">${data.tableHtml}</div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">🧾 Tổng hợp Lợi nhuận từng Đơn có Tự Ghi Lãi (${orderGroups.length} đơn)</div>
+          <div class="panel-sub">Tách bạch 3 chỉ tiêu: Lợi nhuận tự động · Tổng lãi tự ghi · Lợi nhuận cuối cùng của từng đơn</div>
+        </div>
+      </div>
+      ${orderGroups.length ? orderGroups.map(g => `<div class="todo-row">
+        <div class="todo-left">
+          <div class="mini-avatar">${avatar(g.customer || 'ĐH')}</div>
+          <div class="todo-info">
+            <div class="todo-title">
+              <span>${esc(g.customer)}</span>
+              <span class="code">${esc(g.orderCode || g.orderId)}</span>
+              <span class="subline">${esc(g.product || 'Note đơn')}</span>
+              ${g.orderStatus ? `<span class="status ${statusClass(g.orderStatus)}">${esc(g.orderStatus)}</span>` : ''}
+            </div>
+            <div class="todo-meta">
+              <span>Lợi nhuận tự động: <b>${g.autoProfit >= 0 ? '+' : ''}${money(g.autoProfit)} ₫</b></span>
+              <span>· Tổng lãi tự ghi (${g.entries.length} lần): <b class="income-color">+${money(g.manualProfit)} ₫</b></span>
+              <span>· Chi tiết: ${g.entries.map(it => `+${money(it.amount)}₫ (${esc(it.reason)})`).join(' + ')}</span>
+            </div>
+          </div>
+        </div>
+        <div class="todo-right">
+          <b class="${g.finalProfit >= 0 ? 'income-color' : 'expense-color'}" style="font-size:15px" title="Lợi nhuận cuối cùng">${g.finalProfit >= 0 ? '+' : ''}${money(g.finalProfit)} ₫</b>
+          <button type="button" class="iconbtn primary-tint" onclick="openNew('profitnote',{orderId:'${g.orderId}'})">＋ Ghi lãi thêm</button>
+          <button type="button" class="iconbtn" onclick="editRecord('order','${g.orderId}')">Chi tiết đơn</button>
+        </div>
+      </div>`).join('') : '<div class="empty" style="padding:20px"><p>Chưa có đơn hàng nào có khoản tự ghi lãi.</p></div>'}
+    </section>
+  </div>`;
+}
+
+function onSelectProfitNoteOrder() {
+  updateProfitNoteCalcPreview();
+}
+
+function updateProfitNoteCalcPreview() {
+  const zone = document.getElementById('calcPreviewZone');
+  if (!zone) return;
+  const form = document.getElementById('recordForm');
+  const editingId = form?.dataset.id || '';
+  const orderId = val('orderId');
+  const amt = Math.max(0, Math.round(parseNum(val('amount'))));
+  const ord = (db.orderNotes || []).find(x => x.id === orderId);
+  if (!ord) {
+    zone.innerHTML = `<div class="ai-calc-box">
+      <div class="ai-calc-top">
+        <strong style="font-size:13.5px">💰 Tự Ghi Lãi Đơn Hàng</strong>
+        <span style="font-size:12px;color:var(--muted)">Chọn một đơn hàng ở trên để xem chi tiết: Lợi nhuận tự động + Lãi tự ghi = Lợi nhuận cuối cùng</span>
+      </div>
+    </div>`;
+    return;
+  }
+  const m = calcOrderMetrics(ord);
+  const otherManual = m.manualProfitEntries
+    .filter(x => !editingId || x.id !== editingId)
+    .reduce((sum, x) => sum + Math.round(parseNum(x.amount)), 0);
+  const nextManualTotal = otherManual + amt;
+  const nextFinal = m.autoProfit + nextManualTotal;
+
+  zone.innerHTML = `<div class="ai-calc-box ${nextFinal < 0 ? 'loss' : ''}">
+    <div class="ai-calc-top">
+      <strong style="font-size:13.5px">💰 Dự kiến Lợi nhuận cuối cùng (${esc(ord.code || ord.id)} · ${esc(ord.customer)}): <span class="${nextFinal >= 0 ? 'income-color' : 'expense-color'}" style="font-size:17px">${nextFinal >= 0 ? '+' : ''}${money(nextFinal)} ₫</span></strong>
+      <span style="font-size:12px;color:var(--muted)">Bổ sung lãi độc lập · <b>Không ghi đè lãi tự động</b> · <b>Không tạo khoản thu/chi</b></span>
+    </div>
+    <div class="ai-calc-profit-tiers">
+      <div class="ai-profit-tier-card">
+        <span>🤖 Lợi nhuận tự động</span>
+        <b class="${m.autoProfit >= 0 ? 'blue-color' : 'expense-color'}">${m.autoProfit >= 0 ? '+' : ''}${money(m.autoProfit)} ₫</b>
+      </div>
+      <div class="ai-profit-tier-card manual">
+        <span>💰 Tổng lãi tự ghi (gồm khoản này)</span>
+        <b class="income-color">+${money(nextManualTotal)} ₫</b>
+      </div>
+      <div class="ai-profit-tier-card final">
+        <span>📈 Tổng lợi nhuận cuối cùng</span>
+        <b class="${nextFinal >= 0 ? 'income-color' : 'expense-color'}">${nextFinal >= 0 ? '+' : ''}${money(nextFinal)} ₫</b>
+      </div>
+    </div>
+  </div>`;
+}
+
+// ============================================================================
+// KHUNG TỰ GHI LÃI TRỰC TIẾP TRONG MODAL CHI TIẾT / SỬA NOTE ĐƠN
+// ============================================================================
+function getCurrentModalManualProfitList() {
+  const form = document.getElementById('recordForm');
+  const orderId = form?.dataset.id || '';
+  if (orderId) return getManualProfitsForOrder(orderId);
+  return [...draftOrderManualProfits].sort((a, b) =>
+    String(b.recordedAt || '').localeCompare(String(a.recordedAt || '')) || (Number(b.updatedAtMs) || 0) - (Number(a.updatedAtMs) || 0)
+  );
+}
+
+function renderInlineOrderManualProfitList() {
+  const listEl = document.getElementById('orderManualProfitList');
+  const pillEl = document.getElementById('orderManualProfitTotalPill');
+  if (!listEl) return;
+  const entries = getCurrentModalManualProfitList();
+  const total = entries.reduce((s, x) => s + Math.round(parseNum(x.amount)), 0);
+  if (pillEl) {
+    pillEl.textContent = `Tổng lãi tự ghi: +${money(total)} ₫ (${entries.length} lần)`;
+  }
+  if (!entries.length) {
+    listEl.innerHTML = `<div class="subline" style="padding:4px 2px">Chưa có khoản tự ghi lãi nào cho đơn này. Nhập số tiền + ghi chú lý do rồi bấm <b>＋ Ghi lãi này</b> (có thể ghi nhiều lần).</div>`;
+    return;
+  }
+  listEl.innerHTML = entries.map(mp => `<div class="manual-profit-item">
+    <div class="manual-profit-item-main">
+      <span class="manual-profit-item-reason">${esc(mp.reason)}</span>
+      <span class="manual-profit-item-meta">🕒 ${esc(formatRecordedAtDisplay(mp.recordedAt))}</span>
+    </div>
+    <div class="manual-profit-item-right">
+      <span class="manual-profit-amount">+${money(mp.amount)} ₫</span>
+      <button type="button" class="iconbtn" onclick="startEditInlineManualProfit('${mp.id}')">Sửa</button>
+      <button type="button" class="iconbtn danger-tint" onclick="removeInlineManualProfit('${mp.id}')">Xóa</button>
+    </div>
+  </div>`).join('');
+}
+
+function cancelEditInlineManualProfit() {
+  editingInlineManualProfitId = '';
+  const amtEl = document.getElementById('mp_inline_amount');
+  const rsnEl = document.getElementById('mp_inline_reason');
+  const tmEl = document.getElementById('mp_inline_time');
+  const btnEl = document.getElementById('mp_inline_submit_btn');
+  const cancelBtn = document.getElementById('mp_inline_cancel_btn');
+  if (amtEl) amtEl.value = '';
+  if (rsnEl) rsnEl.value = '';
+  if (tmEl) tmEl.value = nowDateTimeLocal();
+  if (btnEl) btnEl.textContent = '＋ Ghi lãi này';
+  if (cancelBtn) cancelBtn.classList.add('hidden');
+}
+
+function startEditInlineManualProfit(entryId) {
+  const entries = getCurrentModalManualProfitList();
+  const target = entries.find(x => x.id === entryId);
+  if (!target) return;
+  editingInlineManualProfitId = entryId;
+  const amtEl = document.getElementById('mp_inline_amount');
+  const rsnEl = document.getElementById('mp_inline_reason');
+  const tmEl = document.getElementById('mp_inline_time');
+  const btnEl = document.getElementById('mp_inline_submit_btn');
+  const cancelBtn = document.getElementById('mp_inline_cancel_btn');
+  if (amtEl) amtEl.value = String(Math.round(parseNum(target.amount)));
+  if (rsnEl) rsnEl.value = target.reason || '';
+  if (tmEl) tmEl.value = normalizeRecordedAt(target.recordedAt);
+  if (btnEl) btnEl.textContent = '✓ Lưu sửa lãi';
+  if (cancelBtn) cancelBtn.classList.remove('hidden');
+  if (amtEl) amtEl.focus();
+}
+
+function submitInlineOrderManualProfit() {
+  hideFormError();
+  const amtEl = document.getElementById('mp_inline_amount');
+  const rsnEl = document.getElementById('mp_inline_reason');
+  const tmEl = document.getElementById('mp_inline_time');
+  const amt = Math.round(parseNum(amtEl?.value));
+  const reason = String(rsnEl?.value || '').trim();
+  const recordedAt = normalizeRecordedAt(tmEl?.value || nowDateTimeLocal());
+
+  if (amt <= 0) {
+    showFormError('Vui lòng nhập Số tiền lãi tự ghi (VND) lớn hơn 0.');
+    amtEl?.focus();
+    return;
+  }
+  if (!reason) {
+    showFormError('Vui lòng nhập Ghi chú / Lý do tự ghi lãi (mỗi khoản phải có ghi chú riêng).');
+    rsnEl?.focus();
+    return;
+  }
+
+  const form = document.getElementById('recordForm');
+  const orderId = form?.dataset.id || '';
+
+  if (orderId) {
+    const res = upsertManualProfitEntry({
+      id: editingInlineManualProfitId,
+      orderId,
+      amount: amt,
+      reason,
+      recordedAt
+    });
+    if (!res.ok) {
+      showFormError(res.error || 'Không thể lưu khoản tự ghi lãi.');
+      return;
+    }
+    cancelEditInlineManualProfit();
+    renderInlineOrderManualProfitList();
+    updateOrderCalcPreview();
+    render();
+    toast(res.isEdit ? `✓ Đã cập nhật khoản tự ghi lãi (+${money(amt)} ₫)` : `✓ Đã tự ghi lãi +${money(amt)} ₫ cho đơn này`);
+    return;
+  }
+
+  // Trường hợp đang tạo đơn mới chưa lưu: lưu vào draftOrderManualProfits, sẽ cam kết khi bấm Lưu đơn
+  const dup = findDuplicateManualProfit(draftOrderManualProfits, {
+    orderId: '',
+    amount: amt,
+    reason,
+    recordedAt,
+    excludeId: editingInlineManualProfitId
+  });
+  if (dup) {
+    showFormError('Khoản tự ghi lãi này bị trùng trong danh sách chờ lưu của đơn.');
+    return;
+  }
+  if (editingInlineManualProfitId) {
+    draftOrderManualProfits = draftOrderManualProfits.map(x => x.id === editingInlineManualProfitId
+      ? { ...x, amount: amt, reason, recordedAt, recordedAtDisplay: formatRecordedAtDisplay(recordedAt), updatedAtMs: Date.now() }
+      : x
+    );
+  } else {
+    draftOrderManualProfits.unshift({
+      id: 'mp_draft_' + makeId(),
+      orderId: '',
+      amount: amt,
+      reason,
+      recordedAt,
+      recordedAtDisplay: formatRecordedAtDisplay(recordedAt),
+      updatedAtMs: Date.now()
+    });
+  }
+  formDirty = true;
+  cancelEditInlineManualProfit();
+  renderInlineOrderManualProfitList();
+  updateOrderCalcPreview();
+  toast(`✓ Đã thêm lãi tự ghi +${money(amt)} ₫ (bấm Lưu thông tin để chốt đơn)`);
+}
+
+function removeInlineManualProfit(entryId) {
+  const form = document.getElementById('recordForm');
+  const orderId = form?.dataset.id || '';
+  if (orderId) {
+    if (deleteManualProfitEntry(entryId, { skipRender: false })) {
+      if (editingInlineManualProfitId === entryId) cancelEditInlineManualProfit();
+      renderInlineOrderManualProfitList();
+      updateOrderCalcPreview();
+    }
+    return;
+  }
+  draftOrderManualProfits = draftOrderManualProfits.filter(x => x.id !== entryId);
+  if (editingInlineManualProfitId === entryId) cancelEditInlineManualProfit();
+  formDirty = true;
+  renderInlineOrderManualProfitList();
+  updateOrderCalcPreview();
+}
+
+// ============================================================================
 // BIỂU MẪU (MODAL) GỌN GÀNG THEO TỪNG BƯỚC & LƯU AN TOÀN TUYỆT ĐỐI
 // ============================================================================
 function markFormDirty() {
@@ -5589,6 +6285,8 @@ function markFormDirty() {
     updatePackItemCalcPreview();
   } else if (kind === 'debtnote') {
     updateDebtNoteCalcPreview();
+  } else if (kind === 'profitnote') {
+    updateProfitNoteCalcPreview();
   } else if ((kind === 'owner_tx' || kind === 'personal_order') && typeof OwnerFinance !== 'undefined') {
     OwnerFinance.updateModalPreview(kind);
   }
@@ -5664,18 +6362,19 @@ function openNewPackItem(cat = 'wood') {
   openNew('packitem', { category: cat, unit: cat === 'shock' ? 'Lần sử dụng' : cat === 'carton' ? 'Thùng' : 'Cái', qty: 0 });
 }
 
-function openNew(kind = view === 'debts' ? 'debtnote' : view === 'ownerfinance' ? 'owner_tx' : view === 'purchases' ? 'purchase' : view === 'finance' ? 'finance' : view === 'shipments' ? 'shipment' : view === 'incidentals' ? (incTab === 'extraship' ? 'extraship' : 'packitem') : 'order', preset = {}) {
+function openNew(kind = view === 'debts' ? 'debtnote' : view === 'profitnotes' ? 'profitnote' : view === 'ownerfinance' ? 'owner_tx' : view === 'purchases' ? 'purchase' : view === 'finance' ? 'finance' : view === 'shipments' ? 'shipment' : view === 'incidentals' ? (incTab === 'extraship' ? 'extraship' : 'packitem') : 'order', preset = {}) {
   const form = document.getElementById('recordForm');
   form.reset();
   form.dataset.kind = kind;
   form.dataset.id = '';
   formDirty = false;
   hideFormError();
-  document.getElementById('modalBox')?.classList.toggle('wide', ['order', 'packitem', 'debtnote', 'owner_tx', 'personal_order'].includes(kind));
+  document.getElementById('modalBox')?.classList.toggle('wide', ['order', 'packitem', 'debtnote', 'profitnote', 'owner_tx', 'personal_order'].includes(kind));
 
   document.getElementById('modalTitle').textContent =
     kind === 'order' ? 'Tạo Note đơn & Tính lãi tự động' :
     kind === 'debtnote' ? '📒 Ghi khoản nợ riêng (Tự đồng bộ Sổ Ghi Nợ & Phần cuối)' :
+    kind === 'profitnote' ? '💰 Tự Ghi Lãi Đơn Hàng (Bổ sung lãi không ghi đè lãi tự động)' :
     kind === 'owner_tx' ? '💸 Ghi nhận Giao dịch Tài chính Cá nhân' :
     kind === 'personal_order' ? '📦 Thêm Đơn hàng Cá nhân (Không tính vào Logistics)' :
     kind === 'owner_account' ? '🏦 Thêm Tài khoản theo dõi' :
@@ -5695,6 +6394,7 @@ function openNew(kind = view === 'debts' ? 'debtnote' : view === 'ownerfinance' 
   if (kind === 'order') updateOrderCalcPreview();
   else if (kind === 'packitem') updatePackItemCalcPreview();
   else if (kind === 'debtnote') updateDebtNoteCalcPreview();
+  else if (kind === 'profitnote') updateProfitNoteCalcPreview();
   else if ((kind === 'owner_tx' || kind === 'personal_order') && typeof OwnerFinance !== 'undefined') OwnerFinance.updateModalPreview(kind);
   else document.getElementById('calcPreviewZone').innerHTML = '';
 
@@ -5786,6 +6486,7 @@ function editRecord(kind, id) {
   const list =
     kind === 'order' ? db.orderNotes :
     kind === 'debtnote' ? db.debtNotes :
+    kind === 'profitnote' ? db.manualProfits :
     kind === 'owner_tx' ? db.ownerTransactions :
     kind === 'personal_order' ? db.personalOrders :
     kind === 'owner_account' ? db.ownerAccounts :
@@ -5802,11 +6503,12 @@ function editRecord(kind, id) {
   form.dataset.id = id;
   formDirty = false;
   hideFormError();
-  document.getElementById('modalBox')?.classList.toggle('wide', ['order', 'packitem', 'debtnote', 'owner_tx', 'personal_order'].includes(kind));
+  document.getElementById('modalBox')?.classList.toggle('wide', ['order', 'packitem', 'debtnote', 'profitnote', 'owner_tx', 'personal_order'].includes(kind));
 
   document.getElementById('modalTitle').textContent =
     kind === 'order' ? 'Cập nhật Note đơn · Đóng gói & Bảng tính' :
     kind === 'debtnote' ? 'Cập nhật Khoản Ghi Nợ Riêng' :
+    kind === 'profitnote' ? 'Cập nhật Khoản Tự Ghi Lãi Đơn Hàng' :
     kind === 'owner_tx' ? 'Cập nhật Giao dịch Tài chính Cá nhân' :
     kind === 'personal_order' ? 'Cập nhật Đơn hàng Cá nhân' :
     kind === 'owner_account' ? 'Cập nhật Tài khoản & Số dư đầu kỳ' :
@@ -5825,6 +6527,7 @@ function editRecord(kind, id) {
   if (kind === 'order') updateOrderCalcPreview();
   else if (kind === 'packitem') updatePackItemCalcPreview();
   else if (kind === 'debtnote') updateDebtNoteCalcPreview();
+  else if (kind === 'profitnote') updateProfitNoteCalcPreview();
   else if ((kind === 'owner_tx' || kind === 'personal_order') && typeof OwnerFinance !== 'undefined') OwnerFinance.updateModalPreview(kind);
   else document.getElementById('calcPreviewZone').innerHTML = '';
 
@@ -6127,7 +6830,8 @@ function readDraftOrderFromForm() {
     warehousePaid: Boolean(document.getElementById('f_warehousePaid')?.checked),
     partnerPaid: prev && prev.partnerPaid !== undefined ? Boolean(prev.partnerPaid) : true,
     status: val('status') || orderStages[0],
-    date: val('date') || dateKey()
+    date: val('date') || dateKey(),
+    ...(id ? { id } : { _draftManualProfits: [...draftOrderManualProfits] })
   };
 }
 
@@ -6155,24 +6859,40 @@ function updateOrderCalcPreview() {
       : `Đang tự động tính nợ = <b>${money(m.autoCustomerDebt)} ₫</b> · Hoặc bấm <b>⚡ Điền Hàng + Cước</b> / gõ số bất kỳ vào ô trên`;
   }
 
-  const posTotal = Math.max(1, Math.max(0, m.shipProfit) + Math.max(0, m.serviceFee) + Math.max(0, m.packProfit) + Math.max(0, m.fxProfit));
+  const posTotal = Math.max(1, Math.max(0, m.shipProfit) + Math.max(0, m.serviceFee) + Math.max(0, m.packProfit) + Math.max(0, m.fxProfit) + Math.max(0, m.manualProfit));
   const wShip = Math.round((Math.max(0, m.shipProfit) / posTotal) * 100);
   const wFee = Math.round((Math.max(0, m.serviceFee) / posTotal) * 100);
   const wPack = Math.round((Math.max(0, m.packProfit) / posTotal) * 100);
-  const wFx = Math.max(0, 100 - wShip - wFee - wPack);
+  const wFx = Math.round((Math.max(0, m.fxProfit) / posTotal) * 100);
+  const wManual = Math.max(0, 100 - wShip - wFee - wPack - wFx);
 
-  zone.innerHTML = `<div class="ai-calc-box ${m.netProfit < 0 ? 'loss' : ''}">
+  zone.innerHTML = `<div class="ai-calc-box ${m.finalProfit < 0 ? 'loss' : ''}">
     <div class="ai-calc-top">
       <div>
-        <strong style="font-size:13.5px">🤖 Lợi nhuận thực tế đơn này: <span class="${m.netProfit >= 0 ? 'income-color' : 'expense-color'}" style="font-size:17px">${m.netProfit >= 0 ? '+' : ''}${money(m.netProfit)} ₫</span></strong>
+        <strong style="font-size:13.5px">🤖 Lợi nhuận cuối cùng đơn này: <span class="${m.finalProfit >= 0 ? 'income-color' : 'expense-color'}" style="font-size:17px">${m.finalProfit >= 0 ? '+' : ''}${money(m.finalProfit)} ₫</span></strong>
       </div>
       <span style="font-size:12px;color:var(--muted)">Phải thu khách: <b>${money(m.totalCollectCustomer)} ₫</b>${m.extraShipTotal > 0 ? ` (gồm Cước ship phát sinh +${money(m.extraShipTotal)} ₫)` : ''} · ${m.customerDebt > 0 ? `<b class="expense-color">📒 Tự động ghi nợ: ${money(m.customerDebt)} ₫</b>` : m.totalCollectCustomer > 0 ? '<b class="income-color">✓ Đã thu đủ</b>' : '<span>Chưa phát sinh phải thu</span>'}</span>
+    </div>
+    <div class="ai-calc-profit-tiers">
+      <div class="ai-profit-tier-card">
+        <span>🤖 Lợi nhuận tự động</span>
+        <b class="${m.autoProfit >= 0 ? 'blue-color' : 'expense-color'}">${m.autoProfit >= 0 ? '+' : ''}${money(m.autoProfit)} ₫</b>
+      </div>
+      <div class="ai-profit-tier-card manual">
+        <span>💰 Tổng lãi tự ghi (${m.manualProfitCount} lần)</span>
+        <b class="income-color">+${money(m.manualProfit)} ₫</b>
+      </div>
+      <div class="ai-profit-tier-card final">
+        <span>📈 Tổng lợi nhuận cuối cùng</span>
+        <b class="${m.finalProfit >= 0 ? 'income-color' : 'expense-color'}">${m.finalProfit >= 0 ? '+' : ''}${money(m.finalProfit)} ₫</b>
+      </div>
     </div>
     <div class="pipeline-track" style="height:8px">
       <div style="width:${wShip}%;background:#20a8d8"></div>
       <div style="width:${wFee}%;background:#4dbd74"></div>
       <div style="width:${wPack}%;background:#f86c6b"></div>
       <div style="width:${wFx}%;background:#f8cb00"></div>
+      ${m.manualProfit > 0 ? `<div style="width:${wManual}%;background:#14b8a6"></div>` : ''}
     </div>
     <div class="ai-calc-metrics">
       <div class="ai-mini">
@@ -6267,6 +6987,8 @@ function renderFields(kind, o) {
     const pkg = o.packages ?? 1;
     showCnyBox = Boolean(parseNum(o.goodsCny) > 0 || ['Thanh toán hộ', 'Mua hộ trọn gói'].includes(line));
     draftOrderPackItems = Array.isArray(o.packagingItems) ? o.packagingItems.map(x => ({ ...x })) : [];
+    draftOrderManualProfits = [];
+    editingInlineManualProfitId = '';
 
     const lineChoices = [
       { val: 'Xách tay', label: '✈️ Xách tay' },
@@ -6415,6 +7137,32 @@ function renderFields(kind, o) {
           </div>
         </div>
 
+        ${currentUserRole !== 'warehouse' ? `<div class="order-profit-box">
+          <div class="order-profit-head">
+            <strong>💰 Tự Ghi Lãi Đơn Hàng (Bổ sung thêm, không ghi đè lãi tự động · Không tạo thu/chi)</strong>
+            <span class="order-profit-total-pill" id="orderManualProfitTotalPill">Tổng lãi tự ghi: +0 ₫ (0 lần)</span>
+          </div>
+          <div class="order-profit-form-grid">
+            <div>
+              <label for="mp_inline_amount">Số tiền lãi tự ghi (₫)</label>
+              <input id="mp_inline_amount" class="field profit-input-highlight" type="text" inputmode="decimal" placeholder="VD: 30.000">
+            </div>
+            <div>
+              <label for="mp_inline_reason">Ghi chú / Lý do tự ghi lãi</label>
+              <input id="mp_inline_reason" class="field" type="text" placeholder="VD: Chênh lệch cước, thưởng săn deal…">
+            </div>
+            <div>
+              <label for="mp_inline_time">Thời gian ghi nhận</label>
+              <input id="mp_inline_time" class="field" type="datetime-local" value="${esc(nowDateTimeLocal())}">
+            </div>
+            <div style="display:flex;gap:6px">
+              <button type="button" class="btn small primary" id="mp_inline_submit_btn" onclick="submitInlineOrderManualProfit()">＋ Ghi lãi này</button>
+              <button type="button" class="btn small subtle hidden" id="mp_inline_cancel_btn" onclick="cancelEditInlineManualProfit()">Hủy</button>
+            </div>
+          </div>
+          <div id="orderManualProfitList" class="manual-profit-list"></div>
+        </div>` : ''}
+
         <div class="check-pills">
           <label class="check-pill">
             <input type="checkbox" id="f_warehousePaid" ${o.warehousePaid ? 'checked' : ''} onchange="updateOrderCalcPreview()">
@@ -6430,6 +7178,7 @@ function renderFields(kind, o) {
       </div>
     `;
     renderDraftOrderPackList();
+    renderInlineOrderManualProfitList();
     return;
   }
 
@@ -6480,6 +7229,36 @@ function renderFields(kind, o) {
         <div class="full">
           <label for="f_note">Ghi chú thêm (Tự gắn giờ &amp; ngày tháng năm ở cuối)</label>
           <textarea id="f_note" class="field" placeholder="Ghi chú hẹn ngày thanh toán hoặc chi tiết đối chiếu…">${esc(o.note || '')}</textarea>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (kind === 'profitnote') {
+    const orderChoices = (db.orderNotes || []).filter(x => x.status !== 'Đã hủy');
+    const selectedOrderId = o.orderId || '';
+    document.getElementById('formFields').innerHTML = `
+      <div class="form-card">
+        <div class="form-card-title"><span>💰 Thông tin Tự Ghi Lãi Đơn Hàng</span></div>
+        <div class="full">
+          <label for="f_orderId">Đơn hàng áp dụng *</label>
+          <select id="f_orderId" class="select" required onchange="onSelectProfitNoteOrder(this.value)">
+            <option value="">-- Chọn đơn hàng áp dụng --</option>
+            ${orderChoices.map(ord => {
+              const m = calcOrderMetrics(ord);
+              return `<option value="${esc(ord.id)}" ${selectedOrderId === ord.id ? 'selected' : ''}>${esc(ord.code || ord.id)} · ${esc(ord.customer)} (${esc(ord.product || ord.goodsType)} · Lãi tự động ${money(m.autoProfit)}₫${m.manualProfit > 0 ? ` · Đã tự ghi +${money(m.manualProfit)}₫` : ''})</option>`;
+            }).join('')}
+          </select>
+        </div>
+        ${field('amount', 'Số tiền lãi tự ghi (VND)', o.amount ?? '', 'money', true, false, 'Ví dụ: 30.000')}
+        <div>
+          <label for="f_recordedAt">Thời gian ghi nhận *</label>
+          <input id="f_recordedAt" class="field" type="datetime-local" required value="${esc(normalizeRecordedAt(o.recordedAt || nowDateTimeLocal()))}">
+        </div>
+        ${field('reason', 'Ghi chú / Lý do tự ghi lãi', o.reason || '', 'text', true, true, 'Ví dụ: Thưởng săn deal, chênh lệch cước thực tế, phụ phí dịch vụ bổ sung…')}
+        <div class="full" style="font-size:12px;color:var(--muted);background:#f0fdfa;padding:9px 12px;border-radius:7px;border:1px solid #99f6e4">
+          ℹ️ <b>Nguyên tắc tính toán:</b> <b>Lợi nhuận cuối cùng = Lợi nhuận tự động + Tổng lãi tự ghi</b>. Lãi tự ghi là khoản bổ sung (hỗ trợ ghi nhiều lần trên cùng 1 đơn), <b>không ghi đè lợi nhuận tự động</b> và <b>không tự động tạo khoản thu hoặc khoản chi trong sổ thu chi</b>.
         </div>
       </div>
     `;
@@ -6712,6 +7491,7 @@ function saveRecord(e) {
       return;
     }
     if (!Array.isArray(db.debtNotes)) db.debtNotes = [];
+    if (!Array.isArray(db.manualProfits)) db.manualProfits = [];
     const prev = db.debtNotes.find(x => x.id === id);
     const status = val('status') || 'Chưa thu';
     const rawPaid = Math.round(parseNum(val('paidAmount')));
@@ -6767,6 +7547,24 @@ function saveRecord(e) {
     closeModal();
     render();
     toast(`✓ Đã lưu vào Sổ Ghi Nợ & hiển thị ở phần cuối (${stamp})`);
+    return;
+  }
+
+  if (kind === 'profitnote') {
+    const res = upsertManualProfitEntry({
+      id,
+      orderId: val('orderId'),
+      amount: val('amount'),
+      reason: val('reason'),
+      recordedAt: val('recordedAt') || nowDateTimeLocal()
+    });
+    if (!res.ok) {
+      showFormError(res.error || 'Không thể lưu khoản tự ghi lãi.', res.field || '');
+      return;
+    }
+    closeModal();
+    render();
+    toast(res.isEdit ? `✓ Đã cập nhật khoản tự ghi lãi & tính lại lợi nhuận (${stamp})` : `✓ Đã tự ghi lãi +${money(res.item.amount)} ₫ cho đơn ${res.item.orderCode || ''} (${stamp})`);
     return;
   }
 
@@ -6880,7 +7678,59 @@ function saveRecord(e) {
       recordClosedPeriodAdjustment(item.date, prev ? 'Sửa số liệu Note đơn kỳ đã chốt' : 'Bổ sung Note đơn vào kỳ đã chốt', `${item.customer} (${item.code})`, changeDesc);
     }
 
+    const pendingInlineMpAmt = Math.round(parseNum(document.getElementById('mp_inline_amount')?.value));
+    const pendingInlineMpReason = String(document.getElementById('mp_inline_reason')?.value || '').trim();
+    const pendingInlineMpTime = normalizeRecordedAt(document.getElementById('mp_inline_time')?.value || nowDateTimeLocal());
+    if (pendingInlineMpAmt > 0 && !pendingInlineMpReason) {
+      showFormError('Bạn đang nhập số tiền Tự Ghi Lãi nhưng chưa nhập Ghi chú / Lý do tự ghi lãi.');
+      document.getElementById('mp_inline_reason')?.focus();
+      return;
+    }
+
     db.orderNotes = prev ? db.orderNotes.map(x => x.id === id ? item : x) : [item, ...db.orderNotes];
+    if (!prev && draftOrderManualProfits.length > 0) {
+      if (!Array.isArray(db.manualProfits)) db.manualProfits = [];
+      draftOrderManualProfits.forEach(draftMp => {
+        const dup = findDuplicateManualProfit(db.manualProfits, {
+          orderId: item.id,
+          amount: draftMp.amount,
+          reason: draftMp.reason,
+          recordedAt: draftMp.recordedAt
+        });
+        if (dup) return;
+        const rec = normalizeRecordedAt(draftMp.recordedAt);
+        db.manualProfits.unshift({
+          id: 'mp_' + makeId(),
+          orderId: item.id,
+          orderCode: item.code || '',
+          customer: item.customer || '',
+          product: item.product || item.goodsType || '',
+          amount: Math.round(parseNum(draftMp.amount)),
+          reason: String(draftMp.reason || '').trim(),
+          recordedAt: rec,
+          recordedAtDisplay: formatRecordedAtDisplay(rec),
+          date: rec.slice(0, 10),
+          updatedAt: stamp,
+          updatedAtMs: nowMs,
+          history: [{ time: stampFull, action: 'Tự ghi lãi đơn hàng', detail: `${item.code || item.id} · +${money(draftMp.amount)} ₫ (${draftMp.reason})` }]
+        });
+      });
+      draftOrderManualProfits = [];
+    }
+    if (pendingInlineMpAmt > 0 && pendingInlineMpReason && item.status !== 'Đã hủy') {
+      const resMp = upsertManualProfitEntry({
+        id: editingInlineManualProfitId,
+        orderId: item.id,
+        amount: pendingInlineMpAmt,
+        reason: pendingInlineMpReason,
+        recordedAt: pendingInlineMpTime
+      });
+      if (!resMp.ok) {
+        showFormError(resMp.error || 'Không thể lưu khoản tự ghi lãi.');
+        return;
+      }
+      editingInlineManualProfitId = '';
+    }
     if (prev && prev.date !== item.date) {
       reconcilePaymentRecordsIntegrity();
     }
@@ -7017,6 +7867,12 @@ function deleteRecord(confirmedInline = false) {
     OwnerFinance.deleteAccount(id);
     return;
   }
+  if (kind === 'profitnote') {
+    if (deleteManualProfitEntry(id, { skipConfirm: confirmedInline })) {
+      closeModal();
+    }
+    return;
+  }
   if (kind === 'personal_order' && typeof OwnerFinance !== 'undefined') {
     if (!confirmedInline && !confirm('Xóa đơn hàng cá nhân này?')) return;
     saveAutoSnapshot(`Trước khi xóa đơn cá nhân ${id}`, true);
@@ -7046,7 +7902,10 @@ function deleteRecord(confirmedInline = false) {
   saveAutoSnapshot(`Trước khi xóa ${target?.customer || target?.name || id}`, true);
   if (target?.date) recordClosedPeriodAdjustment(target.date, 'Xóa bản ghi kỳ đã chốt', target?.customer || target?.name || target?.category || id, `Đã xóa ${target?.product || target?.reason || target?.name || target?.content || target?.category || id}`);
   markDeletedId(id);
-  if (kind === 'order') purgePaymentsForDeletedRecord('order', id);
+  if (kind === 'order') {
+    purgePaymentsForDeletedRecord('order', id);
+    purgeManualProfitsForOrder(id);
+  }
   if (kind === 'extraship') purgePaymentsForDeletedRecord('extraship', id);
   if (kind === 'debtnote') purgePaymentsForDeletedRecord('debtnote', id);
   db[key] = (db[key] || []).filter(x => x.id !== id);
@@ -7069,7 +7928,10 @@ function deleteItemDirect(kind, id) {
   saveAutoSnapshot(`Trước khi xóa ${item.customer}`, true);
   if (item?.date) recordClosedPeriodAdjustment(item.date, 'Xóa bản ghi kỳ đã chốt', item.customer, `Đã xóa ${label}`);
   markDeletedId(id);
-  if (kind === 'order') purgePaymentsForDeletedRecord('order', id);
+  if (kind === 'order') {
+    purgePaymentsForDeletedRecord('order', id);
+    purgeManualProfitsForOrder(id);
+  }
   db[key] = db[key].filter(x => x.id !== id);
   addAuditLog('Xóa bản ghi', `${item.customer}`, `Đã xóa ${label}`);
   persist();
@@ -7126,6 +7988,7 @@ function importData(e, mergeMode = false) {
         transactions: filterOutDeleted(d.transactions, inDel),
         extraShipments: filterOutDeleted(d.extraShipments, inDel),
         debtNotes: filterOutDeleted(d.debtNotes, inDel),
+        manualProfits: filterOutDeleted(d.manualProfits, inDel),
         ownerAccounts: typeof OwnerFinance !== 'undefined'
           ? OwnerFinance.resolveOwnerAccounts(d.ownerAccounts, inDel, Boolean(d._ownerAccountsInitialized || Array.isArray(d.ownerAccounts)))
           : filterOutDeleted(d.ownerAccounts, inDel),
@@ -7227,6 +8090,7 @@ function dbCounts(d = db) {
     transactions: (d.transactions || []).length,
     extraShipments: (d.extraShipments || []).length,
     debtNotes: (d.debtNotes || []).length,
+    manualProfits: (d.manualProfits || []).length,
     ownerTransactions: (d.ownerTransactions || []).length,
     personalOrders: (d.personalOrders || []).length,
     packagingCatalog: (d.packagingCatalog || []).length
@@ -7296,6 +8160,7 @@ function restoreAutoSnapshot(snapId) {
     transactions: filterOutDeleted(d.transactions, snapDel),
     extraShipments: filterOutDeleted(d.extraShipments, snapDel),
     debtNotes: filterOutDeleted(d.debtNotes, snapDel),
+    manualProfits: filterOutDeleted(d.manualProfits, snapDel),
     ownerAccounts: typeof OwnerFinance !== 'undefined'
       ? OwnerFinance.resolveOwnerAccounts(d.ownerAccounts, snapDel, Boolean(d._ownerAccountsInitialized || Array.isArray(d.ownerAccounts)))
       : filterOutDeleted(d.ownerAccounts, snapDel),
@@ -7335,12 +8200,13 @@ function isUntouchedSeedDB(candidate) {
   const txs = candidate.transactions || [];
   const extras = candidate.extraShipments || [];
   const dnotes = candidate.debtNotes || [];
+  const mprofs = candidate.manualProfits || [];
   const otxs = candidate.ownerTransactions || [];
   const pords = candidate.personalOrders || [];
   const packs = candidate.packagingCatalog || [];
 
   if (orders.length !== 2 || ships.length !== 3 || buys.length !== 2 || txs.length !== 2) return false;
-  if (extras.length > 0 || dnotes.length > 0 || otxs.length > 0 || pords.length > 0) return false;
+  if (extras.length > 0 || dnotes.length > 0 || mprofs.length > 0 || otxs.length > 0 || pords.length > 0) return false;
   if (orders.some(x => !seedOrderIds.has(x.id) || (x.history && x.history.length > 1) || x.updatedAtMs)) return false;
   if (ships.some(x => !seedShipIds.has(x.id) || (x.history && x.history.length > 0) || x.updatedAtMs)) return false;
   if (buys.some(x => !seedBuyIds.has(x.id) || (x.history && x.history.length > 0) || x.updatedAtMs)) return false;
@@ -7359,6 +8225,7 @@ function normalizeIncomingDB(raw) {
     transactions: toArr(raw.transactions),
     extraShipments: toArr(raw.extraShipments),
     debtNotes: toArr(raw.debtNotes),
+    manualProfits: toArr(raw.manualProfits),
     ownerAccounts: toArr(raw.ownerAccounts),
     ownerTransactions: toArr(raw.ownerTransactions),
     personalOrders: toArr(raw.personalOrders),
@@ -7377,7 +8244,7 @@ function smartMergeDB(localDb, remoteRaw, opts = {}) {
   const remoteHasData =
     remoteDb.orderNotes.length + remoteDb.shipments.length + remoteDb.purchases.length +
     remoteDb.transactions.length + remoteDb.extraShipments.length + remoteDb.debtNotes.length +
-    remoteDb.ownerTransactions.length + remoteDb.personalOrders.length > 0;
+    remoteDb.manualProfits.length + remoteDb.ownerTransactions.length + remoteDb.personalOrders.length > 0;
 
   // Nếu máy mới mở lần đầu (chỉ có dữ liệu mẫu chưa sửa) và trên mây đã có dữ liệu thật -> tải thẳng dữ liệu thật về
   if (remoteHasData && isUntouchedSeedDB(localDb)) {
@@ -7388,6 +8255,7 @@ function smartMergeDB(localDb, remoteRaw, opts = {}) {
       transactions: remoteDb.transactions,
       extraShipments: remoteDb.extraShipments,
       debtNotes: remoteDb.debtNotes,
+      manualProfits: remoteDb.manualProfits,
       ownerAccounts: remoteDb.ownerAccounts.length ? remoteDb.ownerAccounts : (typeof OwnerFinance !== 'undefined' ? OwnerFinance.defaultOwnerAccounts() : []),
       ownerTransactions: remoteDb.ownerTransactions,
       personalOrders: remoteDb.personalOrders,
@@ -7467,6 +8335,7 @@ function smartMergeDB(localDb, remoteRaw, opts = {}) {
     transactions: mergeList(localDb.transactions, remoteDb.transactions),
     extraShipments: mergeList(localDb.extraShipments, remoteDb.extraShipments),
     debtNotes: mergeList(localDb.debtNotes, remoteDb.debtNotes),
+    manualProfits: mergeList(localDb.manualProfits, remoteDb.manualProfits),
     ownerAccounts: mergeList(localDb.ownerAccounts, remoteDb.ownerAccounts),
     ownerTransactions: mergeList(localDb.ownerTransactions, remoteDb.ownerTransactions),
     personalOrders: mergeList(localDb.personalOrders, remoteDb.personalOrders),
@@ -8268,7 +9137,7 @@ function buildAppContextForDeepSeek() {
 
   const compactOrders = ordersInPeriod.slice(0, 35).map(o => {
     const m = calcOrderMetrics(o);
-    return `- [${o.date}] ${o.code || ''} | ${o.customer} | ${o.lineType}${o.platform ? ` (${normalizePlatformName(o.platform)})` : ''} | ${o.product || o.goodsType} | Lãi: ${money(m.netProfit)}đ | Phải thu: ${money(m.totalCollectCustomer)}đ | Nợ: ${money(m.customerDebt)}đ | TT: ${o.status}`;
+    return `- [${o.date}] ${o.code || ''} | ${o.customer} | ${o.lineType}${o.platform ? ` (${normalizePlatformName(o.platform)})` : ''} | ${o.product || o.goodsType} | Lãi cuối: ${money(m.finalProfit)}đ (Tự động ${money(m.autoProfit)}đ${m.manualProfit ? ` + Tự ghi ${money(m.manualProfit)}đ` : ''}) | Phải thu: ${money(m.totalCollectCustomer)}đ | Nợ: ${money(m.customerDebt)}đ | TT: ${o.status}`;
   }).join('\n');
 
   const appLines = Object.entries(byApp)
@@ -8284,6 +9153,7 @@ function buildAppContextForDeepSeek() {
     overview: 'Dashboard Tổng quan',
     orders: 'Note đơn · Dịch vụ Đóng gói & Tính lãi',
     debts: 'Sổ Ghi Nợ (Tự gom nợ đơn & Ghi nợ riêng)',
+    profitnotes: 'Tự Ghi Lãi Đơn Hàng (Bổ sung lãi đơn, không tạo thu/chi)',
     incidentals: `Chi phí phát sinh & Đóng gói (Tab đang mở: ${incTab === 'extraship' ? '1. Cước ship phát sinh' : incTab === 'wood' ? '2. Đóng hộp gỗ' : incTab === 'carton' ? '3. Đóng hộp carton' : '4. Chống sốc'})`,
     finance: `Thu chi & Báo cáo (Tab đang mở: ${financeTab === 'cashflow' ? 'Thu chi & Dòng tiền' : financeTab === 'periods' ? 'Kỳ chốt 26' : financeTab === 'debts' ? 'Công nợ Khách & Kho' : financeTab === 'report' ? 'Báo cáo AI' : 'Lịch sử chỉnh sửa'})`,
     ownerfinance: 'Quản lý Tài chính Cá nhân & Vốn Chủ Sở Hữu (Tách biệt Logistics)',
@@ -8316,7 +9186,7 @@ DỮ LIỆU THẬT TỪ ỨNG DỤNG DAIRYCOW LOGISTICS (Thời điểm: ${nowSt
 Kỳ đang xem: ${label}${selectedPeriodObj ? ` (${selectedPeriodObj.status === 'closed' ? 'ĐÃ CHỐT' : 'ĐANG HOẠT ĐỘNG'})` : ''}
 TỔNG HỢP KỲ ĐANG XEM:
 - Lưu lượng đơn: ${s.totalTrafficOrders || 0} đơn (${s.orderCount || 0} Note đơn, ${s.shipmentCount || 0} Ký gửi, ${s.purchaseCount || 0} Mua hộ)
-- Lợi nhuận thực tế kỳ này: ${money(s.netProfit || 0)} ₫ (Lãi cước: ${money(s.shipProfitTotal || 0)} ₫ | Phí DV: ${money(s.totalServiceRevenue || 0)} ₫ | Lãi đóng gói: ${money(s.packProfitTotal || 0)} ₫ | Lãi tỷ giá tệ: ${money(s.fxProfitTotal || 0)} ₫ | Chi phát sinh: -${money(s.totalIncidentalExpense || 0)} ₫)
+- Lợi nhuận thực tế kỳ này: ${money(s.netProfit || 0)} ₫ (Lãi cước: ${money(s.shipProfitTotal || 0)} ₫ | Phí DV: ${money(s.totalServiceRevenue || 0)} ₫ | Lãi đóng gói: ${money(s.packProfitTotal || 0)} ₫ | Lãi tỷ giá tệ: ${money(s.fxProfitTotal || 0)} ₫ | Lãi tự ghi đơn: ${money(s.manualProfitTotal || 0)} ₫ | Chi phát sinh: -${money(s.totalIncidentalExpense || 0)} ₫)
 - Dòng tiền thu kỳ này: ${money(s.totalCollectedFromCustomer || 0)} ₫ (trong đó thu công nợ kỳ trước: ${money(s.debtRecoveryIn || 0)} ₫)
 - Dòng tiền chi/chuyển ra kỳ này: ${money(s.totalTransferredOut || 0)} ₫
 - Công nợ phát sinh mới trong kỳ: ${money(s.periodNewCustomerDebt || 0)} ₫

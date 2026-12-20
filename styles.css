@@ -2149,10 +2149,11 @@ tfoot td {
   background-position: right 8px center;
 }
 
-.s-green { background: var(--emerald-pale); color: var(--emerald); border-color: var(--emerald-border); }
-.s-amber { background: var(--amber-pale); color: var(--amber); border-color: var(--amber-border); }
-.s-blue  { background: var(--blue-pale); color: #0284c7; border-color: var(--blue-border); }
-.s-red   { background: var(--rose-pale); color: var(--rose); border-color: var(--rose-border); }
+.s-green  { background: var(--emerald-pale); color: var(--emerald); border-color: var(--emerald-border); }
+.s-amber  { background: var(--amber-pale); color: var(--amber); border-color: var(--amber-border); }
+.s-blue   { background: var(--blue-pale); color: #0284c7; border-color: var(--blue-border); }
+.s-purple { background: #f3e8ff; color: #7e22ce; border-color: #d8b4fe; }
+.s-red    { background: var(--rose-pale); color: var(--rose); border-color: var(--rose-border); }
 
 .note-box {
   margin-top: 6px;
@@ -2600,6 +2601,199 @@ textarea {
 
 @media (max-width: 640px) {
   .order-debt-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Khung Tự Ghi Lãi Đơn Hàng ngay trong biểu mẫu Note đơn (tương tự Khung Ghi Nợ) */
+.order-profit-box {
+  grid-column: 1 / -1;
+  background: linear-gradient(135deg, #ecfdf5 0%, #f0fdfa 100%);
+  border: 1.5px solid #5eead4;
+  border-radius: 9px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.order-profit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.order-profit-head strong {
+  font-size: 13px;
+  font-weight: 800;
+  color: #0f766e;
+}
+
+.order-profit-total-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #ccfbf1;
+  border: 1px solid #5eead4;
+  color: #0f766e;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.order-profit-form-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) minmax(0, 1.05fr) auto;
+  gap: 8px 10px;
+  align-items: end;
+}
+
+.order-profit-form-grid > div {
+  min-width: 0;
+}
+
+.field.profit-input-highlight {
+  background: #ffffff;
+  border: 1.5px solid #2dd4bf;
+  font-weight: 800;
+  color: #0f766e;
+}
+
+.field.profit-input-highlight:focus {
+  border-color: #0d9488;
+  box-shadow: 0 0 0 3px rgba(13, 148, 136, 0.14);
+}
+
+.manual-profit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.manual-profit-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  background: #ffffff;
+  border: 1px solid #99f6e4;
+  border-radius: 7px;
+  flex-wrap: wrap;
+}
+
+.manual-profit-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.manual-profit-item-reason {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.manual-profit-item-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.manual-profit-item-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.manual-profit-amount {
+  font-size: 13px;
+  font-weight: 800;
+  color: #0f766e;
+  white-space: nowrap;
+}
+
+.profit-breakdown-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+}
+
+.profit-tier-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.profit-tier-pill.auto {
+  background: #f1f5f9;
+  color: #334155;
+  border: 1px solid #cbd5e1;
+}
+
+.profit-tier-pill.manual {
+  background: #ccfbf1;
+  color: #0f766e;
+  border: 1px solid #5eead4;
+}
+
+.ai-calc-profit-tiers {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 6px 0 4px;
+}
+
+.ai-profit-tier-card {
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ai-profit-tier-card.manual {
+  background: #f0fdfa;
+  border-color: #99f6e4;
+}
+
+.ai-profit-tier-card.final {
+  background: #ecfdf5;
+  border-color: #6ee7b7;
+}
+
+.ai-profit-tier-card span {
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.ai-profit-tier-card b {
+  font-size: 14px;
+  font-weight: 800;
+}
+
+@media (max-width: 720px) {
+  .order-profit-form-grid {
+    grid-template-columns: 1fr;
+  }
+  .ai-calc-profit-tiers {
     grid-template-columns: 1fr;
   }
 }
