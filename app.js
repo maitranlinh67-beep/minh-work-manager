@@ -75,6 +75,8 @@ let incToDate = dateKey();
 let draftOrderPackItems = [];
 let draftOrderManualProfits = [];
 let editingInlineManualProfitId = '';
+let expandedWarehouseBatchId = '';
+let warehouseBulkModalMode = 'confirm';
 let query = '';
 let todoFilter = 'all';
 let periodMode = 'bizperiod'; // 'bizperiod' | 'day' | 'month' | 'year' | 'all'
@@ -350,6 +352,7 @@ function loadDB() {
         packagingCatalog: resolvePackagingCatalog(d.packagingCatalog, delMap, catInit),
         logs: Array.isArray(d.logs) ? d.logs : [],
         paymentRecords: filterOutDeleted(d.paymentRecords, delMap),
+        warehouseSettlements: filterOutDeleted(d.warehouseSettlements, delMap),
         businessPeriods: Array.isArray(d.businessPeriods) ? d.businessPeriods : [],
         deletedIds: delMap,
         _catalogInitialized: true,
@@ -364,7 +367,7 @@ function loadDB() {
         orderNotes: [], shipments: arr, purchases: [], transactions: [], extraShipments: [], debtNotes: [], manualProfits: [],
         ownerAccounts: typeof OwnerFinance !== 'undefined' ? OwnerFinance.defaultOwnerAccounts() : [],
         ownerTransactions: [], personalOrders: [],
-        packagingCatalog: samplePackagingCatalog(), logs: [], paymentRecords: [], businessPeriods: [],
+        packagingCatalog: samplePackagingCatalog(), logs: [], paymentRecords: [], warehouseSettlements: [], businessPeriods: [],
         deletedIds: {}, _catalogInitialized: true, _ownerAccountsInitialized: true, _userModified: true
       };
     }
@@ -397,6 +400,7 @@ function loadDB() {
       { id: 'l1', time: nowStamp(true), action: 'Khởi động', target: 'Hệ thống', detail: 'Sẵn sàng lưu trữ và tính toán tự động' }
     ],
     paymentRecords: [],
+    warehouseSettlements: [],
     businessPeriods: [],
     deletedIds: {},
     _catalogInitialized: true,
@@ -415,6 +419,7 @@ function persist(options = {}) {
     if (!Array.isArray(db.personalOrders)) db.personalOrders = [];
     db._ownerAccountsInitialized = true;
     if (!Array.isArray(db.paymentRecords)) db.paymentRecords = [];
+    if (!Array.isArray(db.warehouseSettlements)) db.warehouseSettlements = [];
     if (!Array.isArray(db.businessPeriods)) db.businessPeriods = [];
     db._catalogInitialized = true;
     if (!options.preserveSeedFlag) db._userModified = true;
@@ -2503,6 +2508,371 @@ function settleOrderDebt(id, targetType) {
   render();
 }
 
+// ============================================================================
+// TẤT TOÁN CƯỚC KHO HÀNG LOẠT & LỊCH SỬ ĐỢT TẤT TOÁN (ATOMIC / CONSERVATION)
+// ============================================================================
+function resolveOrderDisplayCode(o) {
+  if (!o) return '—';
+  const raw = String(o.code || '').trim();
+  return raw || String(o.id || '—');
+}
+
+function resolveOrderWaybill(o) {
+  if (!o) return '';
+  const direct = String(o.waybill || '').trim();
+  if (direct) return direct;
+  if (o.sourceShipmentId) {
+    const linked = (db.shipments || []).find(s => s && s.id === o.sourceShipmentId);
+    if (linked && linked.waybill) return String(linked.waybill).trim();
+  }
+  return '';
+}
+
+function getEligibleUnpaidWarehouseOrders() {
+  const seenIds = new Set();
+  const result = [];
+  (db.orderNotes || []).forEach(o => {
+    if (!o || !o.id || seenIds.has(o.id)) return;
+    seenIds.add(o.id);
+    if (o.status === 'Đã hủy') return;
+    if (o.warehousePaid) return;
+    const m = calcOrderMetrics(o);
+    if (m.warehouseDebt > 0) {
+      result.push({
+        order: o,
+        metrics: m,
+        shipCost: m.warehouseDebt,
+        orderCode: resolveOrderDisplayCode(o),
+        waybill: resolveOrderWaybill(o)
+      });
+    }
+  });
+  return result;
+}
+
+function calcWarehouseCostStats() {
+  const seenIds = new Set();
+  let unpaidCount = 0;
+  let unpaidTotal = 0;
+  let paidCount = 0;
+  let paidTotal = 0;
+
+  (db.orderNotes || []).forEach(o => {
+    if (!o || !o.id || seenIds.has(o.id)) return;
+    seenIds.add(o.id);
+    if (o.status === 'Đã hủy') return;
+    const cost = Math.max(0, Math.round(parseNum(o.shipCost)));
+    if (cost <= 0) return;
+    if (o.warehousePaid) {
+      paidCount += 1;
+      paidTotal += cost;
+    } else {
+      unpaidCount += 1;
+      unpaidTotal += cost;
+    }
+  });
+
+  return { unpaidCount, unpaidTotal, paidCount, paidTotal };
+}
+
+function nextWarehouseBatchCode(dateStr = dateKey()) {
+  const compactDate = String(dateStr || dateKey()).replace(/-/g, '');
+  const prefix = `TTK-${compactDate}-`;
+  let maxSeq = 0;
+  (db.warehouseSettlements || []).forEach(b => {
+    const code = String(b?.batchCode || '');
+    if (code.startsWith(prefix)) {
+      const seq = Number(code.slice(prefix.length)) || 0;
+      if (seq > maxSeq) maxSeq = seq;
+    }
+  });
+  return `${prefix}${String(maxSeq + 1).padStart(3, '0')}`;
+}
+
+function renderWarehouseBulkSettleModalBody() {
+  const eligible = getEligibleUnpaidWarehouseOrders();
+  const totalOrders = eligible.length;
+  const totalAmount = eligible.reduce((sum, x) => sum + x.shipCost, 0);
+  const fieldsEl = document.getElementById('formFields');
+  if (!fieldsEl) return;
+
+  const isReview = warehouseBulkModalMode === 'review';
+  document.getElementById('modalBox')?.classList.toggle('wide', isReview);
+  document.getElementById('modalTitle').textContent = isReview
+    ? '📋 Xem lại danh sách đơn sẽ Tất Toán Cước Kho'
+    : '📤 Xác nhận Tất Toán Cước Kho Hàng Loạt';
+  document.getElementById('modalSub').textContent = isReview
+    ? `Kiểm tra chi tiết ${totalOrders} đơn chưa thanh toán cước kho trước khi xác nhận.`
+    : 'Chỉ tất toán các đơn đang ở trạng thái chưa thanh toán cước kho và lưu thành 1 đợt đối soát riêng.';
+
+  if (totalOrders === 0) {
+    fieldsEl.innerHTML = `
+      <div class="full wh-bulk-confirm-card">
+        <div class="empty" style="padding:18px 10px">
+          <p>✓ Hiện không có đơn hàng nào đang chờ tất toán cước kho.</p>
+        </div>
+        <div class="wh-bulk-choice-row">
+          <button type="button" class="btn wh-choice-cancel" onclick="cancelBulkWarehouseSettlement()">Đóng</button>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (isReview) {
+    fieldsEl.innerHTML = `
+      <div class="full wh-bulk-confirm-card">
+        <div class="wh-review-summary">
+          <span>Tổng số đơn sẽ tất toán: <b>${totalOrders} đơn</b></span>
+          <span>Tổng số tiền cước kho cần thanh toán: <b>${money(totalAmount)} ₫</b></span>
+        </div>
+        <div class="wh-review-wrap">
+          <table class="wh-review-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Mã đơn hàng</th>
+                <th>Tên khách hàng</th>
+                <th>Mã vận đơn</th>
+                <th style="text-align:right">Số tiền cước kho</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${eligible.map((item, idx) => `<tr>
+                <td>${idx + 1}</td>
+                <td><span class="code">${esc(item.orderCode)}</span><div class="subline">${esc(item.order.product || item.order.goodsType || '')}</div></td>
+                <td><b>${esc(item.order.customer || '—')}</b><div class="subline">Ngày đơn: ${dateText(item.order.date)}</div></td>
+                <td>${item.waybill ? `<span class="code">${esc(item.waybill)}</span>` : '<span class="subline">—</span>'}</td>
+                <td style="text-align:right"><b class="amber-color">${money(item.shipCost)} ₫</b></td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+        <div class="wh-bulk-choice-row">
+          <button type="button" class="btn wh-choice-review" id="whBackToConfirmBtn" onclick="switchWarehouseBulkModalView('confirm')">← Quay lại xác nhận</button>
+          <button type="button" class="btn wh-choice-agree" onclick="executeBulkWarehouseSettlement()">✓ Đồng ý tất toán (${totalOrders} đơn)</button>
+          <button type="button" class="btn wh-choice-cancel" onclick="cancelBulkWarehouseSettlement()">Hủy</button>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  fieldsEl.innerHTML = `
+    <div class="full wh-bulk-confirm-card">
+      <div class="wh-bulk-kpi-row">
+        <div class="wh-bulk-kpi">
+          <span>Tổng số đơn chờ tất toán cước kho</span>
+          <strong>${totalOrders} đơn</strong>
+        </div>
+        <div class="wh-bulk-kpi highlight">
+          <span>Tổng tiền cước kho sẽ thanh toán</span>
+          <strong>${money(totalAmount)} ₫</strong>
+        </div>
+      </div>
+      <div class="wh-bulk-rules">
+        🛡 <b>Nguyên tắc bảo toàn dữ liệu:</b> Chỉ cập nhật trạng thái <b>Đã trả cước kho</b> cho đúng <b>${totalOrders} đơn chưa thanh toán</b> · Giữ nguyên 100% số tiền cước kho ban đầu, doanh thu, lợi nhuận đơn hàng và công nợ khách · Tự động lưu thành 1 đợt lịch sử tất toán riêng.
+      </div>
+      <div class="wh-bulk-choice-row">
+        <button type="button" class="btn wh-choice-agree" id="whConfirmAgreeBtn" onclick="executeBulkWarehouseSettlement()">✓ Đồng ý tất toán</button>
+        <button type="button" class="btn wh-choice-review" id="whConfirmReviewBtn" onclick="switchWarehouseBulkModalView('review')">📋 Xem lại các đơn (${totalOrders})</button>
+        <button type="button" class="btn wh-choice-cancel" id="whConfirmCancelBtn" onclick="cancelBulkWarehouseSettlement()">Hủy</button>
+      </div>
+    </div>
+  `;
+}
+
+function openWarehouseBulkSettleModal(mode = 'confirm') {
+  const eligible = getEligibleUnpaidWarehouseOrders();
+  if (eligible.length === 0) {
+    toast('✓ Hiện tất cả các đơn đều đã thanh toán cước kho!');
+    return false;
+  }
+  warehouseBulkModalMode = mode === 'review' ? 'review' : 'confirm';
+  const form = document.getElementById('recordForm');
+  if (form) {
+    form.reset();
+    form.dataset.kind = 'warehouse_bulk_settle';
+    form.dataset.id = '';
+  }
+  formDirty = false;
+  hideFormError();
+  document.getElementById('deleteZone')?.classList.add('hidden');
+  document.getElementById('recordHistoryZone')?.classList.add('hidden');
+  document.getElementById('modalFooter')?.classList.add('hidden');
+  const previewEl = document.getElementById('calcPreviewZone');
+  if (previewEl) previewEl.innerHTML = '';
+
+  renderWarehouseBulkSettleModalBody();
+  document.getElementById('modal')?.classList.add('open');
+  return true;
+}
+
+function switchWarehouseBulkModalView(mode) {
+  warehouseBulkModalMode = mode === 'review' ? 'review' : 'confirm';
+  hideFormError();
+  renderWarehouseBulkSettleModalBody();
+}
+
+function cancelBulkWarehouseSettlement() {
+  closeModal();
+}
+
+function toggleWarehouseBatchDetail(batchId) {
+  expandedWarehouseBatchId = expandedWarehouseBatchId === batchId ? '' : String(batchId || '');
+  render();
+}
+
+function executeBulkWarehouseSettlement(opts = {}) {
+  hideFormError();
+  if (!Array.isArray(db.warehouseSettlements)) db.warehouseSettlements = [];
+
+  // Kiểm tra lại trạng thái thanh toán của từng đơn ngay trước khi thực thi + khử trùng ID
+  const eligible = getEligibleUnpaidWarehouseOrders();
+  if (eligible.length === 0) {
+    closeModal();
+    toast('Không có đơn hàng nào chưa thanh toán cước kho để tất toán.');
+    return { ok: false, reason: 'NO_ELIGIBLE_ORDERS' };
+  }
+
+  saveAutoSnapshot('Trước khi tất toán cước kho hàng loạt', true);
+
+  // Sao lưu nguyên tử (Atomic Rollback Backup) để không bao giờ xảy ra tất toán dở dang
+  const prevOrdersBackup = JSON.parse(JSON.stringify(db.orderNotes || []));
+  const prevBatchesBackup = JSON.parse(JSON.stringify(db.warehouseSettlements || []));
+  const prevLogsBackup = JSON.parse(JSON.stringify(db.logs || []));
+
+  try {
+    const payDate = dateKey();
+    const stamp = nowStamp();
+    const stampFull = nowStamp(true);
+    const nowMs = Date.now();
+    const batchCode = nextWarehouseBatchCode(payDate);
+    const batchId = 'whs_' + makeId();
+
+    const targetMap = new Map();
+    eligible.forEach(entry => {
+      const beforeMetrics = calcOrderMetrics(entry.order);
+      targetMap.set(entry.order.id, {
+        entry,
+        beforeShipCost: Math.round(parseNum(entry.order.shipCost)),
+        beforeMetrics
+      });
+    });
+
+    const settledItems = [];
+    const processedIds = new Set();
+
+    const nextOrders = (db.orderNotes || []).map(orig => {
+      if (!orig || !orig.id || !targetMap.has(orig.id) || processedIds.has(orig.id)) {
+        return orig;
+      }
+      // Chốt chặn lần 2: nếu đơn đã được thanh toán trước đó thì tuyệt đối không xử lý lần 2
+      if (orig.warehousePaid === true || orig.status === 'Đã hủy') {
+        return orig;
+      }
+      processedIds.add(orig.id);
+      const ref = targetMap.get(orig.id);
+      const shipCost = ref.entry.shipCost;
+      const cloned = {
+        ...orig,
+        warehousePaid: true,
+        warehousePaidDate: payDate,
+        warehouseSettlementBatchId: batchId,
+        warehouseSettlementBatchCode: batchCode,
+        updatedAt: stamp,
+        updatedAtMs: nowMs,
+        history: Array.isArray(orig.history) ? [...orig.history] : []
+      };
+      cloned.history.unshift({
+        time: stampFull,
+        action: 'Tất toán cước kho hàng loạt',
+        detail: `Đợt ${batchCode} · Đã trả kho ${money(shipCost)} ₫ ngày ${dateText(payDate)}`
+      });
+
+      // Kiểm định bất biến tài chính ngay trên từng đơn (Conservation Invariant Check)
+      const afterMetrics = calcOrderMetrics(cloned);
+      if (
+        Math.round(parseNum(cloned.shipCost)) !== ref.beforeShipCost ||
+        afterMetrics.shipCost !== ref.beforeMetrics.shipCost ||
+        afterMetrics.warehouseDebt !== 0 ||
+        afterMetrics.autoProfit !== ref.beforeMetrics.autoProfit ||
+        afterMetrics.manualProfit !== ref.beforeMetrics.manualProfit ||
+        afterMetrics.finalProfit !== ref.beforeMetrics.finalProfit ||
+        afterMetrics.netProfit !== ref.beforeMetrics.netProfit ||
+        afterMetrics.totalCollectCustomer !== ref.beforeMetrics.totalCollectCustomer ||
+        afterMetrics.customerDebt !== ref.beforeMetrics.customerDebt
+      ) {
+        throw new Error(`Sai lệch đối soát tài chính ở đơn ${resolveOrderDisplayCode(orig)} — đã hủy toàn bộ đợt tất toán.`);
+      }
+
+      settledItems.push({
+        orderId: cloned.id,
+        orderCode: resolveOrderDisplayCode(cloned),
+        customer: cloned.customer || '',
+        product: cloned.product || cloned.goodsType || '',
+        waybill: resolveOrderWaybill(cloned),
+        shipCost,
+        orderDate: cloned.date || payDate
+      });
+
+      return cloned;
+    });
+
+    if (opts.simulateFail) {
+      throw new Error('Lỗi mô phỏng ghi bộ nhớ để kiểm định cơ chế Rollback đồng bộ.');
+    }
+
+    if (settledItems.length !== eligible.length) {
+      throw new Error('Số lượng đơn đối soát không khớp danh sách chờ tất toán — đã hủy thao tác để bảo toàn dữ liệu.');
+    }
+
+    const totalAmount = settledItems.reduce((sum, x) => sum + x.shipCost, 0);
+    const batchRecord = {
+      id: batchId,
+      batchCode,
+      settledAt: stampFull,
+      date: payDate,
+      totalOrders: settledItems.length,
+      totalAmount,
+      items: settledItems,
+      updatedAt: stamp,
+      updatedAtMs: nowMs,
+      history: [{
+        time: stampFull,
+        action: 'Tất toán hàng loạt',
+        detail: `${batchCode}: ${settledItems.length} đơn · Tổng cước kho ${money(totalAmount)} ₫`
+      }]
+    };
+
+    db.orderNotes = nextOrders;
+    db.warehouseSettlements = [batchRecord, ...(db.warehouseSettlements || [])];
+    addAuditLog(
+      'Tất toán cước kho hàng loạt',
+      batchCode,
+      `Đã tất toán đồng loạt ${batchRecord.totalOrders} đơn · Tổng tiền cước kho ${money(batchRecord.totalAmount)} ₫`
+    );
+
+    if (!persist()) {
+      throw new Error('Không thể lưu dữ liệu tất toán vào bộ nhớ trình duyệt.');
+    }
+
+    expandedWarehouseBatchId = batchRecord.id;
+    closeModal();
+    render();
+    toast(`✓ Đã tất toán thành công ${batchRecord.totalOrders} đơn (${money(batchRecord.totalAmount)} ₫ · Mã đợt ${batchCode})`);
+    return { ok: true, batch: batchRecord };
+  } catch (err) {
+    // Rollback 100% trạng thái về nguyên vẹn trước khi bấm xác nhận
+    db.orderNotes = prevOrdersBackup;
+    db.warehouseSettlements = prevBatchesBackup;
+    db.logs = prevLogsBackup;
+    const msg = err?.message || 'Xảy ra lỗi khi tất toán hàng loạt. Hệ thống đã hoàn tác để bảo toàn dữ liệu.';
+    showFormError(msg);
+    return { ok: false, error: msg };
+  }
+}
+
 function cleanPhone(p = '') {
   return String(p || '').replace(/\D/g, '');
 }
@@ -2952,6 +3322,7 @@ function openRoleModal() {
   document.getElementById('modalSub').textContent = 'Thiết lập quyền truy cập theo vị trí công việc (Admin, Kho & Đóng gói, Sale/CSKH).';
   document.getElementById('deleteZone').classList.add('hidden');
   document.getElementById('recordHistoryZone').classList.add('hidden');
+  document.getElementById('modalFooter')?.classList.remove('hidden');
   document.getElementById('calcPreviewZone').innerHTML = '';
 
   document.getElementById('formFields').innerHTML = `
@@ -4817,11 +5188,9 @@ function financePage() {
       }
     });
 
-    const partnerDebts = (db.orderNotes || []).filter(o => {
-      if (o.status === 'Đã hủy') return false;
-      const m = calcOrderMetrics(o);
-      return m.warehouseDebt > 0 || m.partnerDebt > 0;
-    });
+    const whEligibleList = getEligibleUnpaidWarehouseOrders();
+    const whStats = calcWarehouseCostStats();
+    const whBatches = [...(db.warehouseSettlements || [])].sort((a, b) => (Number(b.updatedAtMs) || 0) - (Number(a.updatedAtMs) || 0));
 
     const oldPeriodDebtOnly = Math.max(0, liveAllStats.allCustomerDebt - curBizStats.periodNewCustomerDebt);
 
@@ -4876,24 +5245,91 @@ function financePage() {
           <div class="panel-head">
             <div>
               <div class="panel-title">📤 Quản lý Đã Trả Cước Kho (Phải trả)</div>
-              <div class="panel-sub">Tổng cước kho chưa thanh toán: <b class="amber-color">${money(liveAllStats.allWarehouseUnpaid)} ₫</b></div>
+              <div class="panel-sub">Tổng cước kho chưa thanh toán: <b class="amber-color">${money(whStats.unpaidTotal)} ₫</b> (${whStats.unpaidCount} đơn)</div>
+            </div>
+            <button
+              type="button"
+              class="wh-settle-btn"
+              id="bulkWarehouseSettleBtn"
+              onclick="openWarehouseBulkSettleModal('confirm')"
+              ${whStats.unpaidCount === 0 ? 'disabled title="Tất cả các đơn đều đã thanh toán cước kho"' : `title="Tất toán đồng loạt ${whStats.unpaidCount} đơn cước kho đang chờ"`}
+            >✓ TẤT TOÁN${whStats.unpaidCount > 0 ? ` (${whStats.unpaidCount})` : ''}</button>
+          </div>
+          <div class="wh-stats-strip">
+            <div class="wh-stat-pill">
+              <span>Cước kho chờ tất toán</span>
+              <strong class="${whStats.unpaidTotal > 0 ? 'amber-color' : 'income-color'}">${money(whStats.unpaidTotal)} ₫</strong>
+              <small>${whStats.unpaidCount} đơn chưa trả cước kho</small>
+            </div>
+            <div class="wh-stat-pill">
+              <span>Tổng tiền đã trả cước kho</span>
+              <strong class="income-color">${money(whStats.paidTotal)} ₫</strong>
+              <small>${whStats.paidCount} đơn đã tất toán cước kho</small>
             </div>
           </div>
-          ${partnerDebts.length ? partnerDebts.map(o => {
-            const m = calcOrderMetrics(o);
-            return `<div class="todo-row">
+          ${whEligibleList.length ? whEligibleList.map(({ order: o, shipCost, orderCode, waybill }) => `<div class="todo-row">
               <div class="todo-info">
-                <div class="todo-title">${esc(o.product || o.goodsType)} <span class="code">Khách: ${esc(o.customer)}</span></div>
+                <div class="todo-title">
+                  <span class="code">${esc(orderCode)}</span>
+                  <span>${esc(o.product || o.goodsType)}</span>
+                  <span class="code">Khách: ${esc(o.customer)}</span>
+                  ${waybill ? `<span class="code">VĐ: ${esc(waybill)}</span>` : ''}
+                </div>
                 <div class="todo-meta">
-                  ${m.warehouseDebt > 0 ? `Cước kho chưa trả: <b class="amber-color">${money(m.warehouseDebt)} ₫</b> · Ngày đơn ${dateText(o.date)}` : ''}
+                  Cước kho chưa trả: <b class="amber-color">${money(shipCost)} ₫</b> · Ngày đơn ${dateText(o.date)}
                 </div>
               </div>
               <div class="todo-right">
-                ${m.warehouseDebt > 0 ? `<button type="button" class="iconbtn primary-tint" onclick="settleOrderDebt('${o.id}','warehouse')">Đã trả cước kho</button>` : ''}
+                <button type="button" class="iconbtn primary-tint" onclick="settleOrderDebt('${o.id}','warehouse')">Đã trả cước kho</button>
                 <button type="button" class="iconbtn" onclick="editRecord('order','${o.id}')">Sửa</button>
               </div>
-            </div>`;
-          }).join('') : '<div class="empty"><p>✓ Đã thanh toán hết tiền cước kho.</p></div>'}
+            </div>`).join('') : '<div class="empty"><p>✓ Đã thanh toán hết tiền cước kho.</p></div>'}
+          <div class="wh-batch-section">
+            <div class="wh-batch-sec-head">
+              <span class="wh-batch-sec-title">📜 Lịch sử các đợt Tất Toán Cước Kho (${whBatches.length} đợt)</span>
+              ${whBatches.length ? `<span class="subline">Bấm vào từng đợt để đối chiếu danh sách đơn</span>` : ''}
+            </div>
+            ${whBatches.length ? `<div class="wh-batch-list">
+              ${whBatches.map(b => {
+                const isExpanded = expandedWarehouseBatchId === b.id;
+                const items = Array.isArray(b.items) ? b.items : [];
+                return `<div class="wh-batch-card">
+                  <div class="wh-batch-head">
+                    <div>
+                      <div>
+                        <span class="wh-batch-code">${esc(b.batchCode || b.id)}</span>
+                        <b>${b.totalOrders || items.length} đơn hàng</b> · Tổng đã thanh toán: <b class="income-color">${money(b.totalAmount)} ₫</b>
+                      </div>
+                      <div class="wh-batch-meta">🕒 Thực hiện lúc: <b>${esc(b.settledAt || b.updatedAt || '')}</b></div>
+                    </div>
+                    <button type="button" class="btn small" onclick="toggleWarehouseBatchDetail('${esc(b.id)}')">${isExpanded ? '▴ Thu gọn' : `▾ Xem ${items.length} đơn`}</button>
+                  </div>
+                  ${isExpanded ? `<div class="wh-batch-detail">
+                    <table class="wh-review-table">
+                      <thead>
+                        <tr>
+                          <th>#</th>
+                          <th>Mã đơn hàng</th>
+                          <th>Tên khách hàng</th>
+                          <th>Mã vận đơn</th>
+                          <th style="text-align:right">Số tiền cước kho</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${items.map((it, idx) => `<tr>
+                          <td>${idx + 1}</td>
+                          <td><span class="code">${esc(it.orderCode || it.orderId || '—')}</span>${it.product ? `<div class="subline">${esc(it.product)}</div>` : ''}</td>
+                          <td><b>${esc(it.customer || '—')}</b>${it.orderDate ? `<div class="subline">Ngày đơn: ${dateText(it.orderDate)}</div>` : ''}</td>
+                          <td>${it.waybill ? `<span class="code">${esc(it.waybill)}</span>` : '<span class="subline">—</span>'}</td>
+                          <td style="text-align:right"><b class="income-color">${money(it.shipCost)} ₫</b></td>
+                        </tr>`).join('')}
+                      </tbody>
+                    </table>
+                  </div>` : ''}
+                </div>`;
+              }).join('')}
+            </div>` : '<div class="subline">Chưa có đợt tất toán hàng loạt nào được ghi nhận.</div>'}
+          </div>
         </section>
       </div>
     </div>`;
@@ -6337,6 +6773,7 @@ function closeModal() {
   hideFormError();
   document.getElementById('modal').classList.remove('open');
   document.getElementById('modalBox')?.classList.remove('wide');
+  document.getElementById('modalFooter')?.classList.remove('hidden');
   const saveBtnEl = document.getElementById('saveBtn');
   if (saveBtnEl) saveBtnEl.textContent = '✓ Lưu thông tin';
   cancelDeleteModal();
@@ -6386,6 +6823,7 @@ function openNew(kind = view === 'debts' ? 'debtnote' : view === 'profitnotes' ?
   document.getElementById('modalSub').textContent = 'Gõ số bình thường (500000 hoặc 500.000 đều được); tự động lưu thời gian cập nhật.';
   document.getElementById('deleteZone').classList.add('hidden');
   document.getElementById('recordHistoryZone').classList.add('hidden');
+  document.getElementById('modalFooter')?.classList.remove('hidden');
   const saveBtnEl = document.getElementById('saveBtn');
   if (saveBtnEl) saveBtnEl.textContent = '✓ Lưu thông tin';
   cancelDeleteModal();
@@ -6518,6 +6956,7 @@ function editRecord(kind, id) {
     kind === 'finance' ? 'Cập nhật khoản thu / chi' :
     'Cập nhật đơn ký gửi kho';
   document.getElementById('modalSub').textContent = o.updatedAt ? `Lần sửa gần nhất: ${o.updatedAt}` : 'Chỉnh sửa thông tin rồi bấm Lưu.';
+  document.getElementById('modalFooter')?.classList.remove('hidden');
   document.getElementById('deleteZone').classList.remove('hidden');
   const saveBtnEl = document.getElementById('saveBtn');
   if (saveBtnEl) saveBtnEl.textContent = '✓ Lưu thông tin';
@@ -7385,6 +7824,9 @@ function saveRecord(e) {
     closeModal();
     return;
   }
+  if (kind === 'warehouse_bulk_settle') {
+    return;
+  }
   if (kind === 'sync_config') {
     saveSyncSettingsFromModal();
     return;
@@ -7997,6 +8439,7 @@ function importData(e, mergeMode = false) {
         packagingCatalog: resolvePackagingCatalog(d.packagingCatalog, inDel, Boolean(d._catalogInitialized || Array.isArray(d.packagingCatalog))),
         logs: Array.isArray(d.logs) ? d.logs : [],
         paymentRecords: filterOutDeleted(d.paymentRecords, inDel),
+        warehouseSettlements: filterOutDeleted(d.warehouseSettlements, inDel),
         businessPeriods: Array.isArray(d.businessPeriods) ? d.businessPeriods : [],
         deletedIds: inDel,
         _catalogInitialized: true,
@@ -8093,6 +8536,7 @@ function dbCounts(d = db) {
     manualProfits: (d.manualProfits || []).length,
     ownerTransactions: (d.ownerTransactions || []).length,
     personalOrders: (d.personalOrders || []).length,
+    warehouseSettlements: (d.warehouseSettlements || []).length,
     packagingCatalog: (d.packagingCatalog || []).length
   };
 }
@@ -8169,6 +8613,7 @@ function restoreAutoSnapshot(snapId) {
     packagingCatalog: resolvePackagingCatalog(d.packagingCatalog, snapDel, Boolean(d._catalogInitialized || Array.isArray(d.packagingCatalog))),
     logs: Array.isArray(d.logs) ? d.logs : [],
     paymentRecords: filterOutDeleted(d.paymentRecords, snapDel),
+    warehouseSettlements: filterOutDeleted(d.warehouseSettlements, snapDel),
     businessPeriods: Array.isArray(d.businessPeriods) ? d.businessPeriods : [],
     deletedIds: snapDel,
     _catalogInitialized: true,
@@ -8203,10 +8648,11 @@ function isUntouchedSeedDB(candidate) {
   const mprofs = candidate.manualProfits || [];
   const otxs = candidate.ownerTransactions || [];
   const pords = candidate.personalOrders || [];
+  const whs = candidate.warehouseSettlements || [];
   const packs = candidate.packagingCatalog || [];
 
   if (orders.length !== 2 || ships.length !== 3 || buys.length !== 2 || txs.length !== 2) return false;
-  if (extras.length > 0 || dnotes.length > 0 || mprofs.length > 0 || otxs.length > 0 || pords.length > 0) return false;
+  if (extras.length > 0 || dnotes.length > 0 || mprofs.length > 0 || otxs.length > 0 || pords.length > 0 || whs.length > 0) return false;
   if (orders.some(x => !seedOrderIds.has(x.id) || (x.history && x.history.length > 1) || x.updatedAtMs)) return false;
   if (ships.some(x => !seedShipIds.has(x.id) || (x.history && x.history.length > 0) || x.updatedAtMs)) return false;
   if (buys.some(x => !seedBuyIds.has(x.id) || (x.history && x.history.length > 0) || x.updatedAtMs)) return false;
@@ -8232,6 +8678,7 @@ function normalizeIncomingDB(raw) {
     packagingCatalog: toArr(raw.packagingCatalog),
     logs: toArr(raw.logs),
     paymentRecords: toArr(raw.paymentRecords),
+    warehouseSettlements: toArr(raw.warehouseSettlements),
     businessPeriods: toArr(raw.businessPeriods),
     deletedIds: (raw.deletedIds && typeof raw.deletedIds === 'object') ? { ...raw.deletedIds } : {}
   };
@@ -8244,7 +8691,8 @@ function smartMergeDB(localDb, remoteRaw, opts = {}) {
   const remoteHasData =
     remoteDb.orderNotes.length + remoteDb.shipments.length + remoteDb.purchases.length +
     remoteDb.transactions.length + remoteDb.extraShipments.length + remoteDb.debtNotes.length +
-    remoteDb.manualProfits.length + remoteDb.ownerTransactions.length + remoteDb.personalOrders.length > 0;
+    remoteDb.manualProfits.length + remoteDb.ownerTransactions.length + remoteDb.personalOrders.length +
+    remoteDb.warehouseSettlements.length > 0;
 
   // Nếu máy mới mở lần đầu (chỉ có dữ liệu mẫu chưa sửa) và trên mây đã có dữ liệu thật -> tải thẳng dữ liệu thật về
   if (remoteHasData && isUntouchedSeedDB(localDb)) {
@@ -8262,6 +8710,7 @@ function smartMergeDB(localDb, remoteRaw, opts = {}) {
       packagingCatalog: Array.isArray(remoteDb.packagingCatalog) ? remoteDb.packagingCatalog : [],
       logs: remoteDb.logs.slice(0, 300),
       paymentRecords: remoteDb.paymentRecords,
+      warehouseSettlements: remoteDb.warehouseSettlements,
       businessPeriods: remoteDb.businessPeriods,
       deletedIds: remoteDb.deletedIds || {},
       _catalogInitialized: true,
@@ -8342,6 +8791,7 @@ function smartMergeDB(localDb, remoteRaw, opts = {}) {
     packagingCatalog: mergedPack,
     logs: mergedLogs,
     paymentRecords: mergeList(localDb.paymentRecords, remoteDb.paymentRecords),
+    warehouseSettlements: mergeList(localDb.warehouseSettlements, remoteDb.warehouseSettlements),
     businessPeriods: mergePeriods(localDb.businessPeriods, remoteDb.businessPeriods),
     deletedIds: mergedDeleted,
     _catalogInitialized: true,
@@ -8630,6 +9080,7 @@ function openSyncModal() {
   document.getElementById('deleteZone').classList.add('hidden');
   document.getElementById('calcPreviewZone').innerHTML = '';
   document.getElementById('recordHistoryZone').classList.add('hidden');
+  document.getElementById('modalFooter')?.classList.remove('hidden');
 
   const cfg = loadSyncConfig();
   const snaps = loadAutoSnapshots();
