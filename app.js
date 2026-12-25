@@ -77,6 +77,10 @@ let draftOrderManualProfits = [];
 let editingInlineManualProfitId = '';
 let expandedWarehouseBatchId = '';
 let warehouseBulkModalMode = 'confirm';
+let whDebtQuery = '';
+let whDebtPlatform = '';
+let whDebtFromDate = '';
+let whDebtToDate = '';
 let query = '';
 let todoFilter = 'all';
 let periodMode = 'bizperiod'; // 'bizperiod' | 'day' | 'month' | 'year' | 'all'
@@ -2873,6 +2877,320 @@ function executeBulkWarehouseSettlement(opts = {}) {
   }
 }
 
+// ============================================================================
+// BỘ LỌC & XUẤT EXCEL CÔNG NỢ CƯỚC KHO (.XLSX — BẢO MẬT THÔNG TIN KHÁCH HÀNG)
+// ============================================================================
+function hasActiveWarehouseDebtFilter() {
+  return Boolean(
+    String(whDebtQuery || '').trim() ||
+    String(whDebtPlatform || '').trim() ||
+    String(whDebtFromDate || '').trim() ||
+    String(whDebtToDate || '').trim()
+  );
+}
+
+function calcWarehouseDaysSafe(order) {
+  const refDate = dateKey();
+  if (typeof WarehouseExcel !== 'undefined' && typeof WarehouseExcel.calcStorageDays === 'function') {
+    return WarehouseExcel.calcStorageDays(order, refDate);
+  }
+  const cleanOrd = normalizeDateStr(order?.date);
+  const cleanRef = normalizeDateStr(refDate);
+  if (!cleanOrd || !cleanRef) return 0;
+  const [oy, om, od] = cleanOrd.split('-').map(Number);
+  const [ry, rm, rd] = cleanRef.split('-').map(Number);
+  const diff = Math.floor((Date.UTC(ry, rm - 1, rd) - Date.UTC(oy, om - 1, od)) / 86400000);
+  return diff > 0 ? diff : 0;
+}
+
+function getFilteredUnpaidWarehouseOrders(baseList = null) {
+  const allEligible = Array.isArray(baseList) ? baseList : getEligibleUnpaidWarehouseOrders();
+  const q = String(whDebtQuery || '').trim().toLowerCase();
+  const platFilter = String(whDebtPlatform || '').trim();
+  const fromDate = normalizeDateStr(whDebtFromDate);
+  const toDate = normalizeDateStr(whDebtToDate);
+
+  return allEligible.filter(entry => {
+    const o = entry.order;
+    if (!o) return false;
+    const normPlat = normalizePlatformName(o.platform);
+    if (platFilter && normPlat.toLowerCase() !== platFilter.toLowerCase()) {
+      return false;
+    }
+    const oDate = normalizeDateStr(o.date);
+    if (fromDate && (!oDate || oDate < fromDate)) return false;
+    if (toDate && (!oDate || oDate > toDate)) return false;
+    if (q) {
+      const hay = `${entry.orderCode} ${o.product || ''} ${o.goodsType || ''} ${normPlat} ${o.platform || ''} ${o.customer || ''} ${entry.waybill || ''} ${o.date || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function summarizeWarehouseDebtEntries(entries) {
+  let totalOrders = 0;
+  let totalPackages = 0;
+  let totalAmount = 0;
+  const seen = new Set();
+  (entries || []).forEach(entry => {
+    const o = entry && entry.order;
+    if (!o || !o.id || seen.has(o.id)) return;
+    seen.add(o.id);
+    totalOrders += 1;
+    totalPackages += Math.max(1, Math.round(parseNum(o.packages) || 1));
+    totalAmount += Math.max(0, Math.round(Number(entry.shipCost) || 0));
+  });
+  return { totalOrders, totalPackages, totalAmount };
+}
+
+function describeWarehouseDebtFilterTags() {
+  const tags = [];
+  if (whDebtPlatform) tags.push(`App: ${whDebtPlatform}`);
+  if (whDebtFromDate || whDebtToDate) {
+    tags.push(`Ngày: ${whDebtFromDate ? dateText(whDebtFromDate) : '…'} → ${whDebtToDate ? dateText(whDebtToDate) : '…'}`);
+  }
+  if (String(whDebtQuery || '').trim()) {
+    tags.push(`Từ khóa: "${String(whDebtQuery).trim()}"`);
+  }
+  return tags;
+}
+
+function renderWarehouseDebtRowsHtml(entries) {
+  if (!entries || entries.length === 0) {
+    if (hasActiveWarehouseDebtFilter()) {
+      return '<div class="empty"><p>Không có đơn nợ cước kho nào khớp bộ lọc hiện tại.</p></div>';
+    }
+    return '<div class="empty"><p>✓ Đã thanh toán hết tiền cước kho.</p></div>';
+  }
+  return entries.map(({ order: o, shipCost, orderCode, waybill }) => {
+    const normPlat = normalizePlatformName(o.platform);
+    const pkg = Math.max(1, Math.round(parseNum(o.packages) || 1));
+    const days = calcWarehouseDaysSafe(o);
+    return `<div class="todo-row">
+      <div class="todo-info">
+        <div class="todo-title">
+          <span class="code">${esc(orderCode)}</span>
+          <span>${esc(o.product || o.goodsType)}</span>
+          ${platformPill(o.platform)}
+          <span class="code">Khách: ${esc(o.customer)}</span>
+          ${waybill ? `<span class="code">VĐ: ${esc(waybill)}</span>` : ''}
+        </div>
+        <div class="todo-meta">
+          Cước kho chưa trả: <b class="amber-color">${money(shipCost)} ₫</b>
+          · <b>${pkg} kiện</b>
+          · Lưu kho: <b>${days} ngày</b>
+          · App: <b>${esc(normPlat || 'Khác')}</b>
+          · Ngày đơn ${dateText(o.date)}
+        </div>
+      </div>
+      <div class="todo-right">
+        <button type="button" class="iconbtn primary-tint" onclick="settleOrderDebt('${o.id}','warehouse')">Đã trả cước kho</button>
+        <button type="button" class="iconbtn" onclick="editRecord('order','${o.id}')">Sửa</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function updateWarehouseDebtPanelUI() {
+  const allEligible = getEligibleUnpaidWarehouseOrders();
+  const filtered = getFilteredUnpaidWarehouseOrders(allEligible);
+  const filtSum = summarizeWarehouseDebtEntries(filtered);
+  const listEl = document.getElementById('whDebtListArea');
+  if (listEl) listEl.innerHTML = renderWarehouseDebtRowsHtml(filtered);
+
+  const sumEl = document.getElementById('whDebtFilterSummary');
+  if (sumEl) {
+    sumEl.textContent = hasActiveWarehouseDebtFilter()
+      ? `Đang lọc: ${filtSum.totalOrders}/${allEligible.length} đơn · ${filtSum.totalPackages} kiện · ${money(filtSum.totalAmount)} ₫`
+      : `Hiển thị: ${allEligible.length} đơn · ${filtSum.totalPackages} kiện`;
+  }
+
+  document.getElementById('whDebtSearchClearBtn')?.classList.toggle('hidden', !whDebtQuery);
+  document.getElementById('whDebtResetFilterBtn')?.classList.toggle('hidden', !hasActiveWarehouseDebtFilter());
+}
+
+function handleWarehouseDebtSearch(inputEl) {
+  whDebtQuery = String(inputEl?.value || '');
+  updateWarehouseDebtPanelUI();
+}
+
+function setWarehouseDebtPlatform(platformVal) {
+  whDebtPlatform = String(platformVal || '');
+  updateWarehouseDebtPanelUI();
+}
+
+function setWarehouseDebtDateRange(fromVal, toVal) {
+  if (fromVal !== null && fromVal !== undefined) whDebtFromDate = String(fromVal || '');
+  if (toVal !== null && toVal !== undefined) whDebtToDate = String(toVal || '');
+  updateWarehouseDebtPanelUI();
+}
+
+function clearWarehouseDebtFilters() {
+  whDebtQuery = '';
+  whDebtPlatform = '';
+  whDebtFromDate = '';
+  whDebtToDate = '';
+  const qEl = document.getElementById('whDebtSearchInput');
+  if (qEl) qEl.value = '';
+  const pEl = document.getElementById('whDebtPlatformSelect');
+  if (pEl) pEl.value = '';
+  const fEl = document.getElementById('whDebtFromDateInput');
+  if (fEl) fEl.value = '';
+  const tEl = document.getElementById('whDebtToDateInput');
+  if (tEl) tEl.value = '';
+  updateWarehouseDebtPanelUI();
+}
+
+function openWarehouseExcelExportModal() {
+  const allEligible = getEligibleUnpaidWarehouseOrders();
+  const filtered = getFilteredUnpaidWarehouseOrders(allEligible);
+  const allSum = summarizeWarehouseDebtEntries(allEligible);
+  const filtSum = summarizeWarehouseDebtEntries(filtered);
+  const hasFilter = hasActiveWarehouseDebtFilter();
+  const filterTags = describeWarehouseDebtFilterTags();
+  const defaultFile = typeof WarehouseExcel !== 'undefined'
+    ? WarehouseExcel.buildFilename(getVNParts())
+    : `Bao_Cao_Cong_No_Cuoc_Kho_${pad2(getVNParts().day)}_${pad2(getVNParts().month)}_${getVNParts().year}.xlsx`;
+
+  if (allSum.totalOrders === 0) {
+    toast('✓ Hiện không có công nợ cước kho nào để xuất Excel.');
+  }
+
+  const form = document.getElementById('recordForm');
+  if (form) {
+    form.reset();
+    form.dataset.kind = 'warehouse_excel_export';
+    form.dataset.id = '';
+  }
+  formDirty = false;
+  hideFormError();
+  document.getElementById('modalBox')?.classList.add('wide');
+  document.getElementById('modalTitle').textContent = '📊 Xuất Excel Công Nợ Cước Kho';
+  document.getElementById('modalSub').textContent = `Tên file mặc định: ${defaultFile} · Chuẩn Microsoft Excel & WPS Office (.xlsx)`;
+  document.getElementById('deleteZone')?.classList.add('hidden');
+  document.getElementById('recordHistoryZone')?.classList.add('hidden');
+  document.getElementById('modalFooter')?.classList.add('hidden');
+  const previewEl = document.getElementById('calcPreviewZone');
+  if (previewEl) previewEl.innerHTML = '';
+
+  const fieldsEl = document.getElementById('formFields');
+  if (fieldsEl) {
+    fieldsEl.innerHTML = `
+      <div class="full wh-bulk-confirm-card">
+        ${allSum.totalOrders === 0
+          ? `<div class="empty" style="padding:18px 10px"><p>✓ Hiện không có đơn hàng nào đang còn nợ cước kho để xuất báo cáo.</p></div>`
+          : `<div class="wh-export-choice-grid">
+              <div class="wh-export-choice-card primary-card">
+                <div class="wh-export-choice-title">📦 Xuất toàn bộ công nợ</div>
+                <div class="wh-export-choice-desc">Xuất tất cả các đơn hàng đang còn nợ cước kho (tự loại bỏ đơn đã tất toán và đơn đã hủy).</div>
+                <div class="wh-export-choice-metrics">
+                  <span><b>${allSum.totalOrders}</b> đơn</span>
+                  <span>· <b>${allSum.totalPackages}</b> kiện</span>
+                  <span>· <b class="amber-color">${money(allSum.totalAmount)} ₫</b></span>
+                </div>
+                <button type="button" class="btn wh-export-btn-full" id="whExportAllBtn" onclick="exportWarehouseDebtExcel('all')">
+                  ↓ Xuất toàn bộ (${allSum.totalOrders} đơn)
+                </button>
+              </div>
+              <div class="wh-export-choice-card">
+                <div class="wh-export-choice-title">🔍 Xuất công nợ đang lọc</div>
+                <div class="wh-export-choice-desc">${hasFilter
+                  ? `Áp dụng bộ lọc trên web: <b>${filterTags.map(t => esc(t)).join(' · ')}</b>`
+                  : 'Hiện chưa bật bộ lọc riêng trên web (sẽ xuất toàn bộ danh sách đang hiển thị).'}</div>
+                <div class="wh-export-choice-metrics">
+                  <span><b>${filtSum.totalOrders}</b> đơn</span>
+                  <span>· <b>${filtSum.totalPackages}</b> kiện</span>
+                  <span>· <b class="amber-color">${money(filtSum.totalAmount)} ₫</b></span>
+                </div>
+                <button type="button" class="btn wh-export-btn-full" id="whExportFilteredBtn" ${filtSum.totalOrders === 0 ? 'disabled' : ''} onclick="exportWarehouseDebtExcel('filtered')">
+                  ${filtSum.totalOrders === 0 ? 'Không có đơn khớp lọc' : `↓ Xuất đang lọc (${filtSum.totalOrders} đơn)`}
+                </button>
+              </div>
+            </div>`}
+        <div class="wh-export-privacy-box">
+          🔒 <b>Cam kết bảo mật thông tin khách hàng:</b> File Excel chỉ gồm đúng 6 cột đối chiếu với kho (<b>STT · Thông tin hàng hóa · App · Số ngày · Số kiện · Số tiền nợ kho</b>) + dòng tổng kết. <b>Tuyệt đối KHÔNG xuất</b> tên khách hàng, SĐT, địa chỉ, Facebook, Zalo, WeChat hay mã đơn nội bộ.
+        </div>
+        <div class="wh-bulk-choice-row" style="justify-content:flex-end">
+          <button type="button" class="btn wh-choice-cancel" onclick="closeModal()">Đóng</button>
+        </div>
+      </div>
+    `;
+  }
+  document.getElementById('modal')?.classList.add('open');
+  return true;
+}
+
+function exportWarehouseDebtExcel(scope = 'all', opts = {}) {
+  const mode = scope === 'filtered' ? 'filtered' : 'all';
+  const allEligible = getEligibleUnpaidWarehouseOrders();
+  const targetEntries = mode === 'filtered' ? getFilteredUnpaidWarehouseOrders(allEligible) : allEligible;
+
+  if (targetEntries.length === 0) {
+    const emptyMsg = mode === 'filtered'
+      ? 'Không có đơn nợ cước kho nào khớp bộ lọc hiện tại để xuất Excel.'
+      : 'Hiện không có đơn hàng nào đang còn nợ cước kho để xuất Excel.';
+    toast(emptyMsg);
+    return { ok: false, reason: 'EMPTY', message: emptyMsg };
+  }
+
+  if (typeof WarehouseExcel === 'undefined') {
+    const errMsg = 'Chưa tải được module xuất Excel (warehouse-excel.js). Vui lòng tải lại trang (Cmd+Shift+R).';
+    if (!opts.dryRun) alert(errMsg);
+    return { ok: false, reason: 'MODULE_MISSING', message: errMsg };
+  }
+
+  try {
+    const vn = getVNParts();
+    const filename = WarehouseExcel.buildFilename(vn);
+    const refDateStr = vn.dateStr;
+    const expectedSum = summarizeWarehouseDebtEntries(targetEntries);
+
+    const exportData = WarehouseExcel.prepareExportRows(targetEntries, {
+      refDateStr,
+      normalizePlatformFn: normalizePlatformName
+    });
+
+    if (exportData.totalOrders === 0) {
+      const emptyMsg = 'Không có đơn nợ cước kho hợp lệ để xuất Excel.';
+      toast(emptyMsg);
+      return { ok: false, reason: 'EMPTY', message: emptyMsg };
+    }
+
+    // Kiểm định khớp tuyệt đối tổng đơn, tổng kiện, tổng công nợ giữa web và Excel
+    if (
+      exportData.totalOrders !== expectedSum.totalOrders ||
+      exportData.totalPackages !== expectedSum.totalPackages ||
+      exportData.totalDebt !== expectedSum.totalAmount
+    ) {
+      throw new Error('Tổng số liệu xuất Excel không khớp với công nợ trên hệ thống.');
+    }
+
+    const bytes = WarehouseExcel.generateXlsxBytes(exportData, {
+      scope: mode,
+      exportedAtText: nowStamp(true),
+      createdIso: new Date().toISOString()
+    });
+
+    if (!opts.dryRun) {
+      WarehouseExcel.triggerDownload(bytes, filename);
+      addAuditLog(
+        'Xuất Excel công nợ kho',
+        filename,
+        `Phạm vi: ${mode === 'filtered' ? 'Đang lọc' : 'Toàn bộ'} · ${exportData.totalOrders} đơn · ${exportData.totalPackages} kiện · ${money(exportData.totalDebt)} ₫ (ẩn thông tin khách hàng)`
+      );
+      closeModal();
+      toast(`📊 Đã xuất ${filename} (${exportData.totalOrders} đơn · ${money(exportData.totalDebt)} ₫)`);
+    }
+
+    return { ok: true, filename, bytes, exportData };
+  } catch (err) {
+    const msg = err?.message || 'Lỗi khi tạo file Excel công nợ cước kho.';
+    if (!opts.dryRun) showFormError(msg);
+    return { ok: false, reason: 'ERROR', error: msg };
+  }
+}
+
 function cleanPhone(p = '') {
   return String(p || '').replace(/\D/g, '');
 }
@@ -5189,6 +5507,9 @@ function financePage() {
     });
 
     const whEligibleList = getEligibleUnpaidWarehouseOrders();
+    const whFilteredList = getFilteredUnpaidWarehouseOrders(whEligibleList);
+    const whFiltSum = summarizeWarehouseDebtEntries(whFilteredList);
+    const whHasFilter = hasActiveWarehouseDebtFilter();
     const whStats = calcWarehouseCostStats();
     const whBatches = [...(db.warehouseSettlements || [])].sort((a, b) => (Number(b.updatedAtMs) || 0) - (Number(a.updatedAtMs) || 0));
 
@@ -5247,13 +5568,22 @@ function financePage() {
               <div class="panel-title">📤 Quản lý Đã Trả Cước Kho (Phải trả)</div>
               <div class="panel-sub">Tổng cước kho chưa thanh toán: <b class="amber-color">${money(whStats.unpaidTotal)} ₫</b> (${whStats.unpaidCount} đơn)</div>
             </div>
-            <button
-              type="button"
-              class="wh-settle-btn"
-              id="bulkWarehouseSettleBtn"
-              onclick="openWarehouseBulkSettleModal('confirm')"
-              ${whStats.unpaidCount === 0 ? 'disabled title="Tất cả các đơn đều đã thanh toán cước kho"' : `title="Tất toán đồng loạt ${whStats.unpaidCount} đơn cước kho đang chờ"`}
-            >✓ TẤT TOÁN${whStats.unpaidCount > 0 ? ` (${whStats.unpaidCount})` : ''}</button>
+            <div class="wh-head-actions">
+              <button
+                type="button"
+                class="wh-excel-btn"
+                id="exportWarehouseExcelBtn"
+                onclick="openWarehouseExcelExportModal()"
+                ${whStats.unpaidCount === 0 ? 'title="Hiện không có công nợ cước kho để xuất"' : `title="Xuất bảng đối chiếu công nợ cước kho (.xlsx) — ẩn tuyệt đối thông tin khách hàng"`}
+              >📊 XUẤT EXCEL</button>
+              <button
+                type="button"
+                class="wh-settle-btn"
+                id="bulkWarehouseSettleBtn"
+                onclick="openWarehouseBulkSettleModal('confirm')"
+                ${whStats.unpaidCount === 0 ? 'disabled title="Tất cả các đơn đều đã thanh toán cước kho"' : `title="Tất toán đồng loạt ${whStats.unpaidCount} đơn cước kho đang chờ"`}
+              >✓ TẤT TOÁN${whStats.unpaidCount > 0 ? ` (${whStats.unpaidCount})` : ''}</button>
+            </div>
           </div>
           <div class="wh-stats-strip">
             <div class="wh-stat-pill">
@@ -5267,23 +5597,22 @@ function financePage() {
               <small>${whStats.paidCount} đơn đã tất toán cước kho</small>
             </div>
           </div>
-          ${whEligibleList.length ? whEligibleList.map(({ order: o, shipCost, orderCode, waybill }) => `<div class="todo-row">
-              <div class="todo-info">
-                <div class="todo-title">
-                  <span class="code">${esc(orderCode)}</span>
-                  <span>${esc(o.product || o.goodsType)}</span>
-                  <span class="code">Khách: ${esc(o.customer)}</span>
-                  ${waybill ? `<span class="code">VĐ: ${esc(waybill)}</span>` : ''}
-                </div>
-                <div class="todo-meta">
-                  Cước kho chưa trả: <b class="amber-color">${money(shipCost)} ₫</b> · Ngày đơn ${dateText(o.date)}
-                </div>
-              </div>
-              <div class="todo-right">
-                <button type="button" class="iconbtn primary-tint" onclick="settleOrderDebt('${o.id}','warehouse')">Đã trả cước kho</button>
-                <button type="button" class="iconbtn" onclick="editRecord('order','${o.id}')">Sửa</button>
-              </div>
-            </div>`).join('') : '<div class="empty"><p>✓ Đã thanh toán hết tiền cước kho.</p></div>'}
+          <div class="wh-filter-bar" role="region" aria-label="Bộ lọc công nợ cước kho">
+            <div class="search">
+              <span class="search-ico" aria-hidden="true">⌕</span>
+              <input id="whDebtSearchInput" class="field" placeholder="Lọc theo hàng hóa, app, vận đơn, ngày…" value="${esc(whDebtQuery)}" oninput="handleWarehouseDebtSearch(this)">
+              <button type="button" id="whDebtSearchClearBtn" class="search-clear ${whDebtQuery ? '' : 'hidden'}" onclick="whDebtQuery='';document.getElementById('whDebtSearchInput').value='';document.getElementById('whDebtSearchInput').focus();updateWarehouseDebtPanelUI();" title="Xóa từ khóa">×</button>
+            </div>
+            <select id="whDebtPlatformSelect" class="select" aria-label="Lọc theo App đặt hàng" onchange="setWarehouseDebtPlatform(this.value)">
+              <option value="">Tất cả App</option>
+              ${shopPlatforms.map(p => `<option value="${esc(p)}" ${whDebtPlatform === p ? 'selected' : ''}>${esc(p)}</option>`).join('')}
+            </select>
+            <input id="whDebtFromDateInput" class="field wh-filter-date" type="date" aria-label="Từ ngày đơn" title="Từ ngày đơn" value="${esc(whDebtFromDate)}" onchange="setWarehouseDebtDateRange(this.value, null)">
+            <input id="whDebtToDateInput" class="field wh-filter-date" type="date" aria-label="Đến ngày đơn" title="Đến ngày đơn" value="${esc(whDebtToDate)}" onchange="setWarehouseDebtDateRange(null, this.value)">
+            <button type="button" id="whDebtResetFilterBtn" class="btn subtle small ${whHasFilter ? '' : 'hidden'}" onclick="clearWarehouseDebtFilters()">Đặt lại lọc</button>
+            <span class="wh-filter-summary" id="whDebtFilterSummary">${whHasFilter ? `Đang lọc: ${whFiltSum.totalOrders}/${whEligibleList.length} đơn · ${whFiltSum.totalPackages} kiện · ${money(whFiltSum.totalAmount)} ₫` : `Hiển thị: ${whEligibleList.length} đơn · ${whFiltSum.totalPackages} kiện`}</span>
+          </div>
+          <div id="whDebtListArea">${renderWarehouseDebtRowsHtml(whFilteredList)}</div>
           <div class="wh-batch-section">
             <div class="wh-batch-sec-head">
               <span class="wh-batch-sec-title">📜 Lịch sử các đợt Tất Toán Cước Kho (${whBatches.length} đợt)</span>
@@ -7824,7 +8153,7 @@ function saveRecord(e) {
     closeModal();
     return;
   }
-  if (kind === 'warehouse_bulk_settle') {
+  if (kind === 'warehouse_bulk_settle' || kind === 'warehouse_excel_export') {
     return;
   }
   if (kind === 'sync_config') {
