@@ -359,7 +359,7 @@ function loadDB() {
         logs: Array.isArray(d.logs) ? d.logs : [],
         paymentRecords: filterOutDeleted(d.paymentRecords, delMap),
         warehouseSettlements: filterOutDeleted(d.warehouseSettlements, delMap),
-        businessPeriods: Array.isArray(d.businessPeriods) ? d.businessPeriods : [],
+        businessPeriods: filterOutDeleted(d.businessPeriods, delMap),
         periodCloseHistory: Array.isArray(d.periodCloseHistory) ? d.periodCloseHistory : [],
         deletedIds: delMap,
         _catalogInitialized: true,
@@ -1479,6 +1479,58 @@ function computeBusinessPeriodSnapshot(periodInfo) {
   };
 }
 
+// Đếm bản ghi thực tế đang hoạt động trong một kỳ kế toán (dùng để kiểm tra an toàn trước khi xóa kỳ)
+// Lưu ý: dùng getValidPaymentRecords() để bỏ qua phiếu thanh toán mồ côi của đơn đã xóa
+function countPeriodRecords(periodObj) {
+  if (!periodObj || !periodObj.startDate || !periodObj.endDate) {
+    return { total: 0, breakdown: [] };
+  }
+  const orderMap = new Map((db.orderNotes || []).map(o => [o.id, o]));
+  const inP = dStr => isDateInPeriod(dStr, periodObj);
+  const items = [
+    { key: 'orderNotes', label: 'Note đơn', count: (db.orderNotes || []).filter(o => o && inP(o.date)).length },
+    { key: 'shipments', label: 'Đơn ký gửi kho', count: (db.shipments || []).filter(s => s && inP(s.date)).length },
+    { key: 'purchases', label: 'Yêu cầu mua hộ', count: (db.purchases || []).filter(p => p && inP(p.date)).length },
+    { key: 'transactions', label: 'Giao dịch thu chi', count: (db.transactions || []).filter(t => t && inP(t.date)).length },
+    { key: 'extraShipments', label: 'Chi phí phát sinh', count: (db.extraShipments || []).filter(x => x && inP(x.date)).length },
+    { key: 'debtNotes', label: 'Sổ ghi nợ riêng', count: (db.debtNotes || []).filter(d => d && inP(d.date)).length },
+    { key: 'manualProfits', label: 'Tự ghi lãi đơn', count: (db.manualProfits || []).filter(mp => mp && inP(getManualProfitEffectiveDate(mp, orderMap))).length },
+    { key: 'ownerTransactions', label: 'GD Tài chính cá nhân', count: (db.ownerTransactions || []).filter(t => t && inP(t.date)).length },
+    { key: 'personalOrders', label: 'Đơn hàng cá nhân', count: (db.personalOrders || []).filter(po => po && inP(po.date)).length },
+    { key: 'warehouseSettlements', label: 'Đợt tất toán cước kho', count: (db.warehouseSettlements || []).filter(ws => ws && inP(ws.date)).length },
+    { key: 'paymentRecords', label: 'Phiếu thu hợp lệ', count: getValidPaymentRecords().filter(pr => pr && inP(pr.date)).length }
+  ];
+  const breakdown = items.filter(x => x.count > 0);
+  const total = breakdown.reduce((sum, x) => sum + x.count, 0);
+  return { total, breakdown };
+}
+
+function canDeleteBusinessPeriod(periodObj) {
+  if (!periodObj || !periodObj.id) {
+    return { ok: false, reason: 'NOT_FOUND', message: 'Không tìm thấy kỳ kế toán.' };
+  }
+  if (currentUserRole !== 'admin') {
+    return { ok: false, reason: 'FORBIDDEN', message: 'Chỉ Admin (Quản trị viên) mới có quyền xóa kỳ kế toán.' };
+  }
+  const curP = getCurrentBusinessPeriod();
+  if (periodObj.id === curP.id) {
+    return { ok: false, reason: 'ACTIVE_PERIOD', message: 'Không thể xóa kỳ kế toán ĐANG HOẠT ĐỘNG.' };
+  }
+  if (isPeriodManuallyClosed(periodObj)) {
+    return { ok: false, reason: 'CLOSED_PERIOD', message: 'Không thể xóa kỳ kế toán ĐÃ CHỐT SỔ để bảo toàn lịch sử kiểm toán.' };
+  }
+  const counts = countPeriodRecords(periodObj);
+  if (counts.total > 0) {
+    return {
+      ok: false,
+      reason: 'HAS_RECORDS',
+      counts,
+      message: `Kỳ này vẫn còn ${counts.total} bản ghi hoạt động nên không thể xóa để tránh mất dữ liệu.`
+    };
+  }
+  return { ok: true, reason: 'OK', counts };
+}
+
 // Quản lý danh sách kỳ kế toán theo ngày 26 (Asia/Ho_Chi_Minh)
 // - Đúng 00:00 ngày 26: tự động mở kỳ mới với dữ liệu riêng bắt đầu từ 0
 // - KHÔNG tự động chốt sổ kỳ cũ; kỳ cũ chuyển sang CHƯA CHỐT ('open') để đối soát & chốt thủ công
@@ -1489,8 +1541,15 @@ function reconcileBusinessPeriods(nowInput, opts = {}) {
   if (!Array.isArray(db.periodCloseHistory)) db.periodCloseHistory = [];
   const healedPay = reconcilePaymentRecordsIntegrity();
   const curP = getCurrentBusinessPeriod(nowInput);
+  const delMap = (db.deletedIds && typeof db.deletedIds === 'object') ? db.deletedIds : {};
   const periodMap = new Map();
-  db.businessPeriods.forEach(p => { if (p && p.id) periodMap.set(p.id, p); });
+  db.businessPeriods.forEach(p => {
+    if (!p || !p.id) return;
+    const delTs = Number(delMap[p.id]) || 0;
+    const pTs = Number(p.updatedAtMs) || 0;
+    if (p.id !== curP.id && !isPeriodManuallyClosed(p) && delTs > 0 && pTs <= delTs) return;
+    periodMap.set(p.id, p);
+  });
 
   const orderMap = new Map((db.orderNotes || []).map(o => [o.id, o]));
   const discoveredIds = new Set(periodMap.keys());
@@ -1509,7 +1568,7 @@ function reconcileBusinessPeriods(nowInput, opts = {}) {
   (db.ownerTransactions || []).forEach(t => collectDate(t.date));
   (db.personalOrders || []).forEach(po => collectDate(po.date));
   (db.warehouseSettlements || []).forEach(ws => collectDate(ws.date));
-  (db.paymentRecords || []).forEach(p => collectDate(p.date));
+  getValidPaymentRecords().forEach(p => collectDate(p.date));
   discoveredIds.add(curP.id);
 
   let changed = false;
@@ -1520,6 +1579,8 @@ function reconcileBusinessPeriods(nowInput, opts = {}) {
     if (!normalizeDateStr(startDate) || !normalizeDateStr(endDate)) return;
     const pInfo = getBusinessPeriodForDate(startDate);
     const existing = periodMap.get(pid);
+    const delTs = Number(delMap[pInfo.id]) || 0;
+    const nextUpdatedAtMs = Math.max(Date.now(), delTs ? delTs + 1 : 0, existing?.updatedAtMs ? Number(existing.updatedAtMs) + 1 : 0);
 
     if (pInfo.endDate < curP.startDate) {
       // Kỳ cũ đã qua ngày 26: chỉ giữ khóa nếu Admin ĐÃ CHỐT THỦ CÔNG
@@ -1551,7 +1612,7 @@ function reconcileBusinessPeriods(nowInput, opts = {}) {
           closedBy: '',
           snapshot: null,
           adjustments: Array.isArray(existing?.adjustments) ? existing.adjustments : [],
-          updatedAtMs: existing?.updatedAtMs ? Math.max(Date.now(), Number(existing.updatedAtMs) + 1) : Date.now()
+          updatedAtMs: nextUpdatedAtMs
         });
         if (!existing) newlyOpenedPast.push(pInfo.periodName);
         changed = true;
@@ -1575,7 +1636,7 @@ function reconcileBusinessPeriods(nowInput, opts = {}) {
           closedBy: '',
           snapshot: null,
           adjustments: Array.isArray(existing?.adjustments) ? existing.adjustments : [],
-          updatedAtMs: Date.now()
+          updatedAtMs: nextUpdatedAtMs
         });
         changed = true;
       }
@@ -1791,6 +1852,116 @@ function confirmCloseBusinessPeriod(periodId = '') {
   render();
   toast(`🔒 Đã chốt sổ ${p.periodName || p.label} thành công! Dữ liệu chuyển sang chế độ chỉ xem.`);
   return { ok: true, period: p, historyEntry };
+}
+
+function openDeletePeriodModal(periodId = '') {
+  const targetId = periodId || getSelectedBusinessPeriod().id;
+  const p = (db.businessPeriods || []).find(x => x && x.id === targetId);
+  const check = canDeleteBusinessPeriod(p);
+  if (check.reason === 'FORBIDDEN') {
+    alert(check.message);
+    return false;
+  }
+  if (check.reason === 'NOT_FOUND' || check.reason === 'ACTIVE_PERIOD' || check.reason === 'CLOSED_PERIOD') {
+    toast(check.message);
+    return false;
+  }
+
+  const form = document.getElementById('recordForm');
+  if (form) {
+    form.reset();
+    form.dataset.kind = 'period_delete_confirm';
+    form.dataset.id = p.id;
+  }
+  formDirty = false;
+  hideFormError();
+  document.getElementById('modalBox')?.classList.add('wide');
+  document.getElementById('modalTitle').textContent = check.ok
+    ? `🗑 XÓA KỲ KẾ TOÁN — ${p.periodName || p.label}`
+    : `🛡 KHÔNG THỂ XÓA — ${p.periodName || p.label}`;
+  document.getElementById('modalSub').textContent = `Khoảng thời gian: ${dateText(p.startDate)} → ${dateText(p.endDate)} · Trạng thái: CHƯA CHỐT`;
+  document.getElementById('deleteZone')?.classList.add('hidden');
+  document.getElementById('recordHistoryZone')?.classList.add('hidden');
+  document.getElementById('modalFooter')?.classList.add('hidden');
+  const previewEl = document.getElementById('calcPreviewZone');
+  if (previewEl) previewEl.innerHTML = '';
+
+  const fieldsEl = document.getElementById('formFields');
+  if (fieldsEl) {
+    if (check.ok) {
+      fieldsEl.innerHTML = `<div class="full wh-bulk-confirm-card">
+        <div class="ap-close-summary-grid">
+          <div class="wh-bulk-kpi">
+            <span>Kỳ kế toán</span>
+            <strong>${esc(p.periodName || p.label)}</strong>
+            <small>${dateText(p.startDate)} → ${dateText(p.endDate)}</small>
+          </div>
+          <div class="wh-bulk-kpi highlight">
+            <span>Bản ghi hoạt động</span>
+            <strong>0 bản ghi</strong>
+            <small>An toàn để xóa khỏi danh sách quản lý</small>
+          </div>
+        </div>
+        <div class="ap-close-confirm-warn">
+          Thao tác này chỉ xóa kỳ rỗng khỏi danh sách quản lý, KHÔNG ảnh hưởng đến đơn hàng hay dữ liệu các kỳ khác.
+        </div>
+        <div class="wh-bulk-choice-row">
+          <button type="button" class="btn danger-solid" id="confirmDeletePeriodBtn" style="flex:1.2 1 200px;justify-content:center" onclick="confirmDeleteBusinessPeriod('${esc(p.id)}')">🗑 XÁC NHẬN XÓA KỲ</button>
+          <button type="button" class="btn wh-choice-cancel" id="cancelDeletePeriodBtn" onclick="closeModal()">HỦY</button>
+        </div>
+      </div>`;
+    } else {
+      const listHtml = (check.counts?.breakdown || [])
+        .map(b => `<li><b>${esc(b.label)}</b>: ${b.count} bản ghi</li>`)
+        .join('');
+      fieldsEl.innerHTML = `<div class="full wh-bulk-confirm-card">
+        <div class="ap-close-confirm-warn">
+          ${esc(check.message)} Hệ thống khóa xóa kỳ đang có dữ liệu để bảo toàn tuyệt đối và tránh mất mát thông tin.
+        </div>
+        <div style="margin:10px 0 14px;padding:12px 14px;border-radius:10px;background:var(--surface-2, #f8fafc);border:1px solid var(--border, #e2e8f0)">
+          <div style="font-weight:700;margin-bottom:6px">Chi tiết dữ liệu đang thuộc ${esc(p.periodName || p.label)}:</div>
+          <ul style="margin:0;padding-left:18px;line-height:1.7">${listHtml}</ul>
+        </div>
+        <div class="wh-bulk-choice-row">
+          <button type="button" class="btn wh-choice-cancel" id="closeBlockedDeletePeriodBtn" style="flex:1;justify-content:center" onclick="closeModal()">Đóng</button>
+        </div>
+      </div>`;
+    }
+  }
+  document.getElementById('modal')?.classList.add('open');
+  return true;
+}
+
+function confirmDeleteBusinessPeriod(periodId = '') {
+  const targetId = periodId || getSelectedBusinessPeriod().id;
+  if (!Array.isArray(db.businessPeriods)) db.businessPeriods = [];
+  const p = db.businessPeriods.find(x => x && x.id === targetId);
+  const check = canDeleteBusinessPeriod(p);
+  if (!check.ok) {
+    if (check.reason === 'FORBIDDEN') alert(check.message);
+    else toast(check.message);
+    return { ok: false, reason: check.reason, counts: check.counts };
+  }
+
+  saveAutoSnapshot(`Trước khi xóa ${p.periodName || p.label}`, true);
+  markDeletedId(p.id);
+  db.businessPeriods = db.businessPeriods.filter(x => x && x.id !== p.id);
+
+  const curId = getCurrentBusinessPeriod().id;
+  if (selectedBusinessPeriodId === p.id) selectedBusinessPeriodId = curId;
+  if (periodDetailId === p.id) periodDetailId = curId;
+
+  addAuditLog(
+    'Xóa kỳ kế toán',
+    p.periodName || p.label,
+    `Đã xóa kỳ rỗng ${p.label} (${dateText(p.startDate)} – ${dateText(p.endDate)}) khỏi danh sách quản lý.`
+  );
+
+  persist({ skipSnapshot: true });
+  closeModal();
+  render();
+  toast(`🗑 Đã xóa ${p.periodName || p.label} khỏi danh sách kỳ kế toán`);
+  return { ok: true, deletedId: p.id };
 }
 
 function startPeriodCloseWatcher() {
@@ -4298,6 +4469,7 @@ function renderActivePeriodContextBar() {
       </select>
       ${activeP.id !== curP.id ? `<button type="button" class="btn small" onclick="selectBusinessPeriod('${esc(curP.id)}')">↩ Về kỳ hiện tại</button>` : ''}
       ${!isClosed && currentUserRole === 'admin' ? `<button type="button" class="btn small ap-close-btn" onclick="openClosePeriodModal('${esc(activeP.id)}')">🔒 Chốt sổ kỳ này</button>` : ''}
+      ${activeP.id !== curP.id && !isClosed && currentUserRole === 'admin' ? `<button type="button" class="btn small danger-outline" onclick="openDeletePeriodModal('${esc(activeP.id)}')">🗑 Xóa kỳ</button>` : ''}
     </div>
   </div>`;
 }
@@ -4346,6 +4518,7 @@ function renderBusinessPeriodBanner() {
         </select>
         ${activeP.id !== curP.id ? `<button type="button" class="btn small" onclick="selectBusinessPeriod('${esc(curP.id)}')">↩ Kỳ hiện tại</button>` : ''}
         ${!isClosed && currentUserRole === 'admin' ? `<button type="button" class="btn small ap-close-btn" id="openClosePeriodBtn" onclick="openClosePeriodModal('${esc(activeP.id)}')">🔒 CHỐT SỔ KỲ KẾ TOÁN</button>` : ''}
+        ${activeP.id !== curP.id && !isClosed && currentUserRole === 'admin' ? `<button type="button" class="btn small danger-outline" id="openDeletePeriodBtn" onclick="openDeletePeriodModal('${esc(activeP.id)}')">🗑 Xóa kỳ</button>` : ''}
         <button type="button" class="btn small" onclick="openFinanceSubtab('periods')">📜 Lịch sử chốt sổ (${(db.periodCloseHistory || []).length})</button>
       </div>
     </div>
@@ -5714,6 +5887,7 @@ function renderBusinessPeriodsTab(topToolbar) {
                 <td data-label="Thao tác">
                   <div class="row-actions">
                     ${pMeta.key !== 'closed' && currentUserRole === 'admin' ? `<button type="button" class="iconbtn primary-tint" onclick="openClosePeriodModal('${esc(p.id)}')">🔒 Chốt sổ</button>` : ''}
+                    ${p.id !== curP.id && pMeta.key !== 'closed' && currentUserRole === 'admin' ? `<button type="button" class="iconbtn danger-tint" onclick="openDeletePeriodModal('${esc(p.id)}')">🗑 Xóa</button>` : ''}
                     <button type="button" class="iconbtn ${isSel ? 'primary-tint' : ''}" onclick="periodDetailId='${esc(p.id)}';render()">Đối chiếu</button>
                     <button type="button" class="iconbtn" onclick="openBusinessPeriodOnDashboard('${esc(p.id)}')">Mở Dashboard</button>
                   </div>
@@ -8725,7 +8899,7 @@ function saveRecord(e) {
     closeModal();
     return;
   }
-  if (kind === 'warehouse_bulk_settle' || kind === 'warehouse_excel_export' || kind === 'period_close_confirm' || kind === 'missing_date_audit') {
+  if (kind === 'warehouse_bulk_settle' || kind === 'warehouse_excel_export' || kind === 'period_close_confirm' || kind === 'period_delete_confirm' || kind === 'missing_date_audit') {
     return;
   }
   if (form.dataset.readonly === '1') {
@@ -9362,7 +9536,7 @@ function importData(e, mergeMode = false) {
         logs: Array.isArray(d.logs) ? d.logs : [],
         paymentRecords: filterOutDeleted(d.paymentRecords, inDel),
         warehouseSettlements: filterOutDeleted(d.warehouseSettlements, inDel),
-        businessPeriods: Array.isArray(d.businessPeriods) ? d.businessPeriods : [],
+        businessPeriods: filterOutDeleted(d.businessPeriods, inDel),
         periodCloseHistory: Array.isArray(d.periodCloseHistory) ? d.periodCloseHistory : [],
         deletedIds: inDel,
         _catalogInitialized: true,
@@ -9538,7 +9712,7 @@ function restoreAutoSnapshot(snapId) {
     logs: Array.isArray(d.logs) ? d.logs : [],
     paymentRecords: filterOutDeleted(d.paymentRecords, snapDel),
     warehouseSettlements: filterOutDeleted(d.warehouseSettlements, snapDel),
-    businessPeriods: Array.isArray(d.businessPeriods) ? d.businessPeriods : [],
+    businessPeriods: filterOutDeleted(d.businessPeriods, snapDel),
     periodCloseHistory: Array.isArray(d.periodCloseHistory) ? d.periodCloseHistory : [],
     deletedIds: snapDel,
     _catalogInitialized: true,
@@ -9638,7 +9812,7 @@ function smartMergeDB(localDb, remoteRaw, opts = {}) {
       logs: remoteDb.logs.slice(0, 300),
       paymentRecords: remoteDb.paymentRecords,
       warehouseSettlements: remoteDb.warehouseSettlements,
-      businessPeriods: remoteDb.businessPeriods,
+      businessPeriods: filterOutDeleted(remoteDb.businessPeriods, remoteDb.deletedIds || {}),
       periodCloseHistory: remoteDb.periodCloseHistory,
       deletedIds: remoteDb.deletedIds || {},
       _catalogInitialized: true,
@@ -9692,6 +9866,9 @@ function smartMergeDB(localDb, remoteRaw, opts = {}) {
       const normalized = (p.status === 'closed' && !p.manualClosed)
         ? { ...p, status: 'open', manualClosed: false, closedAt: '', closedAtMs: 0, closedBy: '', snapshot: null }
         : p;
+      const delTs = Number(mergedDeleted[normalized.id]) || 0;
+      const pTs = Number(normalized.updatedAtMs) || 0;
+      if (delTs && !isPeriodManuallyClosed(normalized) && pTs <= delTs) return;
       const ex = map.get(normalized.id);
       if (!ex) { map.set(normalized.id, normalized); return; }
       const pClosed = isPeriodManuallyClosed(normalized);
