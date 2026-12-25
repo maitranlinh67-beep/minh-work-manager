@@ -19,7 +19,7 @@
   const PERSONAL_ORDER_PAY_STATUSES = ['Chưa thanh toán', 'Thanh toán một phần', 'Đã thanh toán'];
 
   let ownerTab = 'overview'; // 'overview' | 'record' | 'orders' | 'history'
-  let ownerPeriodMode = 'month'; // 'day' | 'month' | 'custom' | 'all'
+  let ownerPeriodMode = 'bizperiod'; // 'bizperiod' | 'day' | 'month' | 'custom' | 'all'
   let ownerDate = '';
   let ownerMonth = '';
   let ownerFromDate = '';
@@ -137,6 +137,12 @@
     if (mode === 'all') return true;
     const clean = typeof normalizeDateStr === 'function' ? normalizeDateStr(dStr) : String(dStr || '').slice(0, 10);
     if (!clean) return false;
+    if (mode === 'bizperiod') {
+      if (typeof getSelectedBusinessPeriod === 'function' && typeof isDateInPeriod === 'function') {
+        return isDateInPeriod(clean, getSelectedBusinessPeriod());
+      }
+      return clean.startsWith(ownerMonth);
+    }
     if (mode === 'day') return clean === ownerDate;
     if (mode === 'month') return clean.startsWith(ownerMonth);
     if (mode === 'custom') {
@@ -150,6 +156,9 @@
   function getOwnerPeriodLabel(modeOverride = null) {
     ensureDateDefaults();
     const mode = modeOverride || ownerPeriodMode;
+    if (mode === 'bizperiod' && typeof getSelectedBusinessPeriod === 'function') {
+      return getSelectedBusinessPeriod().label;
+    }
     if (mode === 'day') return `Ngày ${dateText(ownerDate)}`;
     if (mode === 'month') {
       const [y, m] = (ownerMonth || dateKey().slice(0, 7)).split('-');
@@ -157,6 +166,10 @@
     }
     if (mode === 'custom') return `Từ ${dateText(ownerFromDate)} đến ${dateText(ownerToDate)}`;
     return 'Toàn bộ lịch sử';
+  }
+
+  function isSelectedBizPeriodLocked() {
+    return typeof isSelectedPeriodClosed === 'function' && isSelectedPeriodClosed();
   }
 
   // Tính số dư thực tế từng tài khoản từ toàn bộ lịch sử giao dịch (chống trùng tuyệt đối)
@@ -300,6 +313,7 @@
   function renderPeriodBar() {
     ensureDateDefaults();
     return `<div class="period-bar">
+      <button type="button" class="chip ${ownerPeriodMode === 'bizperiod' ? 'active' : ''}" onclick="OwnerFinance.setPeriodMode('bizperiod')">📅 Kỳ kế toán</button>
       <button type="button" class="chip ${ownerPeriodMode === 'day' ? 'active' : ''}" onclick="OwnerFinance.setPeriodMode('day')">Ngày</button>
       <button type="button" class="chip ${ownerPeriodMode === 'month' ? 'active' : ''}" onclick="OwnerFinance.setPeriodMode('month')">Tháng</button>
       <button type="button" class="chip ${ownerPeriodMode === 'custom' ? 'active' : ''}" onclick="OwnerFinance.setPeriodMode('custom')">Tùy chọn</button>
@@ -493,6 +507,7 @@
 
     let sumGoods = 0, sumShip = 0, sumOtherFees = 0, sumTotal = 0, sumPaid = 0;
     const isAdmin = currentUserRole === 'admin';
+    const isLocked = isSelectedBizPeriodLocked();
 
     const rows = filtered.map(po => {
       const t = calcPersonalOrderTotals(po);
@@ -527,9 +542,11 @@
         </td>
         <td data-label="Thao tác">
           <div class="row-actions">
-            ${t.unpaidAmount > 0 ? `<button type="button" class="iconbtn primary-tint" onclick="OwnerFinance.markPersonalOrderPaid('${po.id}')">✓ Đã TT</button>` : ''}
-            ${isAdmin ? `<button type="button" class="iconbtn" onclick="OwnerFinance.editPersonalOrder('${po.id}')">Sửa</button>
-            <button type="button" class="iconbtn danger-tint" onclick="OwnerFinance.deletePersonalOrder('${po.id}')">Xóa</button>` : '<span class="subline">Chỉ Admin sửa</span>'}
+            ${!isLocked && t.unpaidAmount > 0 ? `<button type="button" class="iconbtn primary-tint" onclick="OwnerFinance.markPersonalOrderPaid('${po.id}')">✓ Đã TT</button>` : ''}
+            ${isAdmin ? (isLocked
+              ? `<button type="button" class="iconbtn" onclick="OwnerFinance.editPersonalOrder('${po.id}')">👁 Xem</button>`
+              : `<button type="button" class="iconbtn" onclick="OwnerFinance.editPersonalOrder('${po.id}')">Sửa</button>
+                 <button type="button" class="iconbtn danger-tint" onclick="OwnerFinance.deletePersonalOrder('${po.id}')">Xóa</button>`) : '<span class="subline">Chỉ Admin sửa</span>'}
           </div>
         </td>
       </tr>`;
@@ -609,6 +626,7 @@
 
     let sumAmt = 0;
     const isAdmin = currentUserRole === 'admin';
+    const isLocked = isSelectedBizPeriodLocked();
 
     const rows = filtered.map(tx => {
       const meta = getTxTypeMeta(tx.type);
@@ -640,10 +658,12 @@
         <td data-label="Thao tác">
           <div class="row-actions">
             ${tx.personalOrderId
-              ? (isAdmin ? `<button type="button" class="iconbtn" onclick="OwnerFinance.editPersonalOrder('${tx.personalOrderId}')">Sửa ở Đơn</button>` : '<span class="subline">Chỉ Admin sửa</span>')
+              ? (isAdmin ? `<button type="button" class="iconbtn" onclick="OwnerFinance.editPersonalOrder('${tx.personalOrderId}')">${isLocked ? '👁 Xem đơn' : 'Sửa ở Đơn'}</button>` : '<span class="subline">Chỉ Admin sửa</span>')
               : (isAdmin
-                  ? `<button type="button" class="iconbtn" onclick="OwnerFinance.editTx('${tx.id}')">Sửa</button>
-                     <button type="button" class="iconbtn danger-tint" onclick="OwnerFinance.deleteTx('${tx.id}')">Xóa</button>`
+                  ? (isLocked
+                      ? `<button type="button" class="iconbtn" onclick="OwnerFinance.editTx('${tx.id}')">👁 Xem</button>`
+                      : `<button type="button" class="iconbtn" onclick="OwnerFinance.editTx('${tx.id}')">Sửa</button>
+                         <button type="button" class="iconbtn danger-tint" onclick="OwnerFinance.deleteTx('${tx.id}')">Xóa</button>`)
                   : '<span class="subline">Chỉ Admin sửa</span>')}
           </div>
         </td>
@@ -716,10 +736,11 @@
     ensureOwnerCollections(db);
     ensureDateDefaults();
     const summary = calcOwnerFinanceSummary();
-    const txTotal = (db.ownerTransactions || []).length;
-    const poTotal = (db.personalOrders || []).length;
+    const txTotal = (db.ownerTransactions || []).filter(tx => tx && tx.id && matchesOwnerPeriod(tx.date)).length;
+    const poTotal = (db.personalOrders || []).filter(po => po && po.id && matchesOwnerPeriod(po.date)).length;
+    const contextBarHtml = typeof renderActivePeriodContextBar === 'function' ? renderActivePeriodContextBar() : '';
 
-    const topToolbar = `<div class="toolbar-row">
+    const topToolbar = `${contextBarHtml}<div class="toolbar-row">
       <div class="subtabs" role="tablist" aria-label="4 Chức năng Tài chính Cá nhân">
         <button type="button" class="subtab ${ownerTab === 'overview' ? 'active' : ''}" onclick="OwnerFinance.setTab('overview')">📊 A. Tổng quan &amp; Dashboard</button>
         <button type="button" class="subtab ${ownerTab === 'record' ? 'active' : ''}" onclick="OwnerFinance.setTab('record')">💸 B. Ghi giao dịch</button>
@@ -740,6 +761,7 @@
   // ==================== MODAL BIỂU MẪU (Tận dụng chung Modal hiện có của App) ====================
   function openNewTx(defaultType = 'capital_in') {
     ensureOwnerCollections(db);
+    if (typeof guardClosedPeriodWrite === 'function' && guardClosedPeriodWrite(undefined, 'ghi giao dịch cá nhân mới')) return;
     pendingReceiptDataUrl = '';
     const preset = { type: defaultType, date: dateKey() };
     if (defaultType === 'capital_in') {
@@ -770,6 +792,7 @@
 
   function openNewPersonalOrder() {
     ensureOwnerCollections(db);
+    if (typeof guardClosedPeriodWrite === 'function' && guardClosedPeriodWrite(undefined, 'thêm đơn hàng cá nhân mới')) return;
     openNew('personal_order', {
       date: dateKey(),
       paymentStatus: 'Chưa thanh toán',
@@ -1122,6 +1145,11 @@
       }
 
       const prev = db.ownerTransactions.find(x => x.id === id);
+      const nextDate = val('date') || dateKey();
+      if (typeof guardClosedPeriodWrite === 'function') {
+        if (prev?.date && guardClosedPeriodWrite(prev.date, 'chỉnh sửa giao dịch thuộc kỳ đã chốt')) return true;
+        if (guardClosedPeriodWrite(nextDate, 'ghi giao dịch vào kỳ đã chốt')) return true;
+      }
       const history = Array.isArray(prev?.history) ? [...prev.history] : [];
       const meta = getTxTypeMeta(type);
       const rawUrl = val('receiptUrl');
@@ -1162,6 +1190,11 @@
         return true;
       }
       const prev = db.personalOrders.find(x => x.id === id);
+      const nextPoDate = val('date') || dateKey();
+      if (typeof guardClosedPeriodWrite === 'function') {
+        if (prev?.date && guardClosedPeriodWrite(prev.date, 'chỉnh sửa đơn cá nhân thuộc kỳ đã chốt')) return true;
+        if (guardClosedPeriodWrite(nextPoDate, 'lưu đơn cá nhân vào kỳ đã chốt')) return true;
+      }
       const history = Array.isArray(prev?.history) ? [...prev.history] : [];
       const draft = {
         goodsCny: parseNum(val('goodsCny')),
@@ -1219,6 +1252,7 @@
     ensureOwnerCollections(db);
     const po = db.personalOrders.find(x => x.id === id);
     if (!po) return;
+    if (typeof guardClosedPeriodWrite === 'function' && guardClosedPeriodWrite(po.date, 'cập nhật thanh toán đơn cá nhân thuộc kỳ đã chốt')) return;
     const totals = calcPersonalOrderTotals(po);
     const stamp = nowStamp();
     const stampFull = nowStamp(true);
@@ -1243,6 +1277,7 @@
     }
     const tx = (db.ownerTransactions || []).find(x => x.id === id);
     if (!tx) return;
+    if (typeof guardClosedPeriodWrite === 'function' && guardClosedPeriodWrite(tx.date, 'xóa giao dịch cá nhân thuộc kỳ đã chốt')) return;
     if (!confirm(`Xóa giao dịch "${tx.title}" (${money(tx.amount)} ₫)?`)) return;
     saveAutoSnapshot(`Trước khi xóa GD cá nhân ${tx.title}`, true);
     markDeletedId(id);
@@ -1260,6 +1295,7 @@
     }
     const po = (db.personalOrders || []).find(x => x.id === id);
     if (!po) return;
+    if (typeof guardClosedPeriodWrite === 'function' && guardClosedPeriodWrite(po.date, 'xóa đơn hàng cá nhân thuộc kỳ đã chốt')) return;
     if (!confirm(`Xóa đơn hàng cá nhân "${po.product}" (${money(calcPersonalOrderTotals(po).totalCost)} ₫)? (Giao dịch thanh toán liên kết cũng sẽ được gỡ bỏ để cân bằng số dư).`)) return;
     saveAutoSnapshot(`Trước khi xóa đơn cá nhân ${po.product}`, true);
     markDeletedId(id);
@@ -1331,9 +1367,9 @@
     render();
   }
 
-  function setPeriodMode(mode) {
+  function setPeriodMode(mode, opts = {}) {
     ownerPeriodMode = mode;
-    render();
+    if (!opts.skipRender) render();
   }
 
   function setDateVal(which, v) {

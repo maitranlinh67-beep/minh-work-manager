@@ -66,7 +66,7 @@ let db = loadDB();
 let view = 'overview';
 let financeTab = 'cashflow'; // 'cashflow' | 'debts' | 'report' | 'periods' | 'history'
 let incTab = 'extraship'; // 'extraship' | 'wood' | 'carton' | 'shock'
-let incPeriodMode = 'all'; // 'day' | 'week' | 'month' | 'custom' | 'all'
+let incPeriodMode = 'bizperiod'; // 'bizperiod' | 'day' | 'week' | 'month' | 'custom' | 'all'
 let incDate = dateKey();
 let incWeekDate = dateKey();
 let incMonth = dateKey().slice(0, 7);
@@ -86,6 +86,8 @@ let todoFilter = 'all';
 let periodMode = 'bizperiod'; // 'bizperiod' | 'day' | 'month' | 'year' | 'all'
 let selectedBusinessPeriodId = ''; // '' => luôn bám kỳ kinh doanh đang hoạt động
 let periodDetailId = ''; // kỳ đang mở xem báo cáo đối chiếu chi tiết trong tab Kỳ chốt 26
+let periodListFilter = 'all'; // 'all' | 'active' | 'open' | 'closed'
+let logPeriodOnly = true;
 let periodDate = dateKey();
 let periodMonth = dateKey().slice(0, 7);
 let periodYear = String(getVNParts().year);
@@ -358,6 +360,7 @@ function loadDB() {
         paymentRecords: filterOutDeleted(d.paymentRecords, delMap),
         warehouseSettlements: filterOutDeleted(d.warehouseSettlements, delMap),
         businessPeriods: Array.isArray(d.businessPeriods) ? d.businessPeriods : [],
+        periodCloseHistory: Array.isArray(d.periodCloseHistory) ? d.periodCloseHistory : [],
         deletedIds: delMap,
         _catalogInitialized: true,
         _ownerAccountsInitialized: true,
@@ -371,7 +374,7 @@ function loadDB() {
         orderNotes: [], shipments: arr, purchases: [], transactions: [], extraShipments: [], debtNotes: [], manualProfits: [],
         ownerAccounts: typeof OwnerFinance !== 'undefined' ? OwnerFinance.defaultOwnerAccounts() : [],
         ownerTransactions: [], personalOrders: [],
-        packagingCatalog: samplePackagingCatalog(), logs: [], paymentRecords: [], warehouseSettlements: [], businessPeriods: [],
+        packagingCatalog: samplePackagingCatalog(), logs: [], paymentRecords: [], warehouseSettlements: [], businessPeriods: [], periodCloseHistory: [],
         deletedIds: {}, _catalogInitialized: true, _ownerAccountsInitialized: true, _userModified: true
       };
     }
@@ -406,6 +409,7 @@ function loadDB() {
     paymentRecords: [],
     warehouseSettlements: [],
     businessPeriods: [],
+    periodCloseHistory: [],
     deletedIds: {},
     _catalogInitialized: true,
     _ownerAccountsInitialized: true,
@@ -425,6 +429,7 @@ function persist(options = {}) {
     if (!Array.isArray(db.paymentRecords)) db.paymentRecords = [];
     if (!Array.isArray(db.warehouseSettlements)) db.warehouseSettlements = [];
     if (!Array.isArray(db.businessPeriods)) db.businessPeriods = [];
+    if (!Array.isArray(db.periodCloseHistory)) db.periodCloseHistory = [];
     db._catalogInitialized = true;
     if (!options.preserveSeedFlag) db._userModified = true;
     const payload = JSON.stringify(db);
@@ -731,6 +736,9 @@ function upsertManualProfitEntry({ id = '', orderId = '', amount = 0, reason = '
   const ord = (db.orderNotes || []).find(x => x.id === orderId);
   if (!ord) return { ok: false, error: 'Vui lòng chọn Đơn hàng áp dụng hợp lệ.', field: 'orderId' };
   if (ord.status === 'Đã hủy') return { ok: false, error: 'Không thể tự ghi lãi cho đơn hàng đã hủy.', field: 'orderId' };
+  if (guardClosedPeriodWrite(ord.date, 'thêm hoặc sửa khoản Tự Ghi Lãi cho đơn thuộc kỳ đã chốt')) {
+    return { ok: false, error: 'Đơn hàng thuộc kỳ kế toán đã chốt sổ (chỉ xem).', field: 'orderId' };
+  }
   const amt = Math.round(parseNum(amount));
   if (amt <= 0) return { ok: false, error: 'Vui lòng nhập Số tiền lãi tự ghi (VND) lớn hơn 0.', field: 'amount' };
   const cleanReason = String(reason || '').trim();
@@ -787,8 +795,10 @@ function deleteManualProfitEntry(id, opts = {}) {
   if (!id || !Array.isArray(db.manualProfits)) return false;
   const target = db.manualProfits.find(x => x.id === id);
   if (!target) return false;
+  const ordForGuard = (db.orderNotes || []).find(x => x.id === target.orderId);
+  if (guardClosedPeriodWrite(ordForGuard?.date || target.date, 'xóa khoản Tự Ghi Lãi thuộc kỳ đã chốt')) return false;
   if (!opts.skipConfirm && !confirm(`Xóa khoản Tự Ghi Lãi +${money(target.amount)} ₫ ("${target.reason}")?`)) return false;
-  const ord = (db.orderNotes || []).find(x => x.id === target.orderId);
+  const ord = ordForGuard;
   saveAutoSnapshot(`Trước khi xóa tự ghi lãi ${target.customer || target.orderCode || id}`, true);
   if (ord?.date) {
     recordClosedPeriodAdjustment(ord.date, 'Xóa tự ghi lãi đơn kỳ đã chốt', `${ord.customer} (${ord.code || ord.id})`, `Xóa +${money(target.amount)} ₫ (${target.reason})`);
@@ -969,8 +979,9 @@ function calcOrderMetrics(o) {
 }
 
 // ============================================================================
-// HỆ THỐNG CHỐT KỲ KINH DOANH NGÀY 26 HÀNG THÁNG (MÚI GIỜ ASIA/HO_CHI_MINH)
-// Chu kỳ: 26/M -> 25/(M+1) · Tự chốt lúc 00:00 ngày 26 · Không xóa dữ liệu gốc
+// HỆ THỐNG KỲ KẾ TOÁN ĐỘC LẬP & CHỐT SỔ THỦ CÔNG (CHU KỲ NGÀY 26)
+// - Ngày 01..25: thuộc kỳ hiện tại · 00:00 ngày 26: chuyển sang kỳ mới từ 0
+// - KHÔNG tự động chốt sổ ngày 26; kỳ cũ ở trạng thái CHƯA CHỐT cho tới khi Admin chốt
 // ============================================================================
 function normalizeDateStr(dStr) {
   const s = String(dStr || '').trim().slice(0, 10);
@@ -989,13 +1000,144 @@ function getBusinessPeriodForDate(dateStr) {
   const startDate = `${sy}-${pad2(sm)}-${pad2(BIZ_CLOSE_DAY)}`;
   const endDate = `${ey}-${pad2(em)}-${pad2(BIZ_CLOSE_DAY - 1)}`;
   const id = `${startDate}_${endDate}`;
+  const periodName = `Kỳ ${pad2(em)}/${ey}`;
   return {
     id,
+    periodName,
     startDate,
     endDate,
-    label: `Kỳ ${dateText(startDate)} – ${dateText(endDate)}`,
-    shortLabel: `${pad2(BIZ_CLOSE_DAY)}/${pad2(sm)} – ${pad2(BIZ_CLOSE_DAY - 1)}/${pad2(em)}/${ey}`
+    label: `${periodName} (${dateText(startDate)} – ${dateText(endDate)})`,
+    shortLabel: `${periodName} · ${pad2(BIZ_CLOSE_DAY)}/${pad2(sm)}–${pad2(BIZ_CLOSE_DAY - 1)}/${pad2(em)}`
   };
+}
+
+function isDateInPeriod(dateStr, periodObj) {
+  if (!periodObj || !periodObj.startDate || !periodObj.endDate) return true;
+  const clean = normalizeDateStr(dateStr);
+  if (!clean) return false;
+  return clean >= periodObj.startDate && clean <= periodObj.endDate;
+}
+
+function getManualProfitEffectiveDate(mp, orderMap = null) {
+  if (!mp) return '';
+  if (mp.orderId) {
+    const ord = orderMap ? orderMap.get(mp.orderId) : (db.orderNotes || []).find(o => o && o.id === mp.orderId);
+    if (ord && normalizeDateStr(ord.date)) return normalizeDateStr(ord.date);
+  }
+  return normalizeDateStr(mp.date);
+}
+
+function isPeriodManuallyClosed(periodObj) {
+  return Boolean(periodObj && periodObj.status === 'closed' && periodObj.manualClosed === true);
+}
+
+function getPeriodStatusMeta(p) {
+  if (isPeriodManuallyClosed(p)) {
+    return { key: 'closed', label: 'ĐÃ CHỐT', badge: '🔒 ĐÃ CHỐT', cls: 'closed' };
+  }
+  if (p && p.status === 'active') {
+    return { key: 'active', label: 'ĐANG HOẠT ĐỘNG', badge: '● ĐANG HOẠT ĐỘNG', cls: 'active' };
+  }
+  return { key: 'open', label: 'CHƯA CHỐT', badge: '⏳ CHƯA CHỐT', cls: 'open' };
+}
+
+function getCurrentActorLabel() {
+  if (currentUserRole === 'warehouse') return 'Nhân viên Kho (WMS)';
+  if (currentUserRole === 'sales') return 'Nhân viên Sale (OMS)';
+  return 'Admin (Quản trị viên)';
+}
+
+function getClosedPeriodForDate(dateStr) {
+  const clean = normalizeDateStr(dateStr);
+  if (!clean || !Array.isArray(db.businessPeriods)) return null;
+  const pid = getBusinessPeriodForDate(clean).id;
+  const found = db.businessPeriods.find(p => p && p.id === pid && isPeriodManuallyClosed(p));
+  return found || null;
+}
+
+function isDateInClosedPeriod(dateStr) {
+  return Boolean(getClosedPeriodForDate(dateStr));
+}
+
+function isSelectedPeriodClosed() {
+  return isPeriodManuallyClosed(getSelectedBusinessPeriod());
+}
+
+function guardClosedPeriodWrite(dateStr, actionLabel = 'chỉnh sửa dữ liệu') {
+  const targetClosed = dateStr !== undefined && dateStr !== null && String(dateStr).trim() !== ''
+    ? getClosedPeriodForDate(dateStr)
+    : (isSelectedPeriodClosed() ? getSelectedBusinessPeriod() : null);
+  if (!targetClosed) return false;
+  const name = targetClosed.periodName || targetClosed.label;
+  toast(`🔒 ${name} ĐÃ CHỐT SỔ (chỉ xem) — không thể ${actionLabel}.`);
+  return true;
+}
+
+function findRecordsWithInvalidPeriodDate() {
+  const issues = [];
+  const checkArr = (arr, moduleLabel, kind, labelFn) => {
+    (arr || []).forEach(item => {
+      if (!item || !item.id) return;
+      if (!normalizeDateStr(item.date)) {
+        issues.push({ kind, id: item.id, moduleLabel, label: labelFn(item), rawDate: item.date || '' });
+      }
+    });
+  };
+  checkArr(db.orderNotes, 'Note Đơn', 'order', o => `${o.customer || '—'} · ${o.product || o.goodsType || o.code || o.id}`);
+  checkArr(db.shipments, 'Đơn Ký Gửi', 'shipment', s => `${s.customer || '—'} · ${s.waybill || s.product || s.id}`);
+  checkArr(db.purchases, 'Yêu Cầu Mua Hộ', 'purchase', p => `${p.customer || '—'} · ${p.product || p.id}`);
+  checkArr(db.transactions, 'Thu Chi', 'finance', t => `${t.category || '—'} · ${money(t.amount)} ₫`);
+  checkArr(db.extraShipments, 'Cước Ship PS', 'extraship', x => `${x.customer || '—'} · ${x.content || x.id}`);
+  checkArr(db.debtNotes, 'Sổ Ghi Nợ', 'debtnote', d => `${d.customer || '—'} · ${d.reason || d.id}`);
+  checkArr(db.ownerTransactions, 'Tài Chính Cá Nhân', 'owner_tx', t => `${t.title || t.type || t.id}`);
+  checkArr(db.personalOrders, 'Đơn Cá Nhân', 'personal_order', po => `${po.product || po.id}`);
+  const orderMap = new Map((db.orderNotes || []).map(o => [o.id, o]));
+  (db.manualProfits || []).forEach(mp => {
+    if (!mp || !mp.id) return;
+    if (!getManualProfitEffectiveDate(mp, orderMap)) {
+      issues.push({ kind: 'profitnote', id: mp.id, moduleLabel: 'Tự Ghi Lãi', label: `${mp.customer || '—'} · ${mp.reason || mp.id}`, rawDate: mp.date || '' });
+    }
+  });
+  return issues;
+}
+
+function openMissingDateRecordsModal() {
+  const issues = findRecordsWithInvalidPeriodDate();
+  const form = document.getElementById('recordForm');
+  if (form) {
+    form.reset();
+    form.dataset.kind = 'missing_date_audit';
+    form.dataset.id = '';
+  }
+  formDirty = false;
+  hideFormError();
+  document.getElementById('modalBox')?.classList.add('wide');
+  document.getElementById('modalTitle').textContent = `⚠ Bản ghi thiếu hoặc sai ngày hạch toán (${issues.length})`;
+  document.getElementById('modalSub').textContent = 'Hệ thống giữ nguyên các bản ghi này và KHÔNG tự suy đoán ngày/kỳ. Quản trị viên hãy kiểm tra và cập nhật đúng ngày thực tế.';
+  document.getElementById('deleteZone')?.classList.add('hidden');
+  document.getElementById('recordHistoryZone')?.classList.add('hidden');
+  document.getElementById('modalFooter')?.classList.add('hidden');
+  const previewEl = document.getElementById('calcPreviewZone');
+  if (previewEl) previewEl.innerHTML = '';
+
+  const fieldsEl = document.getElementById('formFields');
+  if (fieldsEl) {
+    fieldsEl.innerHTML = `<div class="full wh-bulk-confirm-card">
+      ${issues.length ? `<div class="wh-review-wrap"><table class="wh-review-table">
+        <thead><tr><th>Phân hệ</th><th>Bản ghi</th><th>Ngày hiện có</th><th>Thao tác</th></tr></thead>
+        <tbody>${issues.map(it => `<tr>
+          <td><span class="code">${esc(it.moduleLabel)}</span></td>
+          <td>${esc(it.label)}</td>
+          <td>${it.rawDate ? esc(it.rawDate) : '<span class="expense-color">Trống</span>'}</td>
+          <td><button type="button" class="btn small" onclick="editRecord('${esc(it.kind)}','${esc(it.id)}')">Bổ sung ngày</button></td>
+        </tr>`).join('')}</tbody>
+      </table></div>` : '<div class="empty"><p>✓ Tất cả bản ghi đều có ngày hạch toán hợp lệ.</p></div>'}
+      <div class="wh-bulk-choice-row" style="justify-content:flex-end">
+        <button type="button" class="btn" onclick="closeModal()">Đóng</button>
+      </div>
+    </div>`;
+  }
+  document.getElementById('modal')?.classList.add('open');
 }
 
 function getNextBusinessPeriod(p) {
@@ -1226,7 +1368,7 @@ function recordClosedPeriodAdjustment(recordDate, action, target, detail) {
   const dStr = normalizeDateStr(recordDate);
   if (!dStr || !Array.isArray(db.businessPeriods)) return;
   const pInfo = getBusinessPeriodForDate(dStr);
-  const closedP = db.businessPeriods.find(p => p.id === pInfo.id && p.status === 'closed');
+  const closedP = db.businessPeriods.find(p => p.id === pInfo.id && isPeriodManuallyClosed(p));
   if (!closedP) return;
   if (!Array.isArray(closedP.adjustments)) closedP.adjustments = [];
   closedP.adjustments.unshift({
@@ -1330,23 +1472,27 @@ function computeBusinessPeriodSnapshot(periodInfo) {
     txIn: st.txIn,
     txOut: st.txOut,
     periodNewCustomerDebt: st.periodNewCustomerDebt,
+    periodWarehouseUnpaid: st.periodWarehouseUnpaid || 0,
     endingCustomerDebt: st.allCustomerDebt,
     endingWarehouseDebt: st.allWarehouseUnpaid,
     endingDebtItems
   };
 }
 
-// Tự động đối chiếu và chốt các kỳ kinh doanh đã qua 00:00 ngày 26 (Asia/Ho_Chi_Minh)
-// Hoạt động kể cả khi ứng dụng không được mở lúc 00:00 ngày 26 (idempotent, không tạo trùng kỳ)
+// Quản lý danh sách kỳ kế toán theo ngày 26 (Asia/Ho_Chi_Minh)
+// - Đúng 00:00 ngày 26: tự động mở kỳ mới với dữ liệu riêng bắt đầu từ 0
+// - KHÔNG tự động chốt sổ kỳ cũ; kỳ cũ chuyển sang CHƯA CHỐT ('open') để đối soát & chốt thủ công
+// - Các kỳ đã được Admin bấm CHỐT SỔ thủ công (manualClosed === true) được bảo toàn tuyệt đối
 function reconcileBusinessPeriods(nowInput, opts = {}) {
   if (!Array.isArray(db.businessPeriods)) db.businessPeriods = [];
   if (!Array.isArray(db.paymentRecords)) db.paymentRecords = [];
+  if (!Array.isArray(db.periodCloseHistory)) db.periodCloseHistory = [];
   const healedPay = reconcilePaymentRecordsIntegrity();
   const curP = getCurrentBusinessPeriod(nowInput);
   const periodMap = new Map();
   db.businessPeriods.forEach(p => { if (p && p.id) periodMap.set(p.id, p); });
 
-  // Thu thập tất cả kỳ có dữ liệu phát sinh trước hoặc trong kỳ hiện tại
+  const orderMap = new Map((db.orderNotes || []).map(o => [o.id, o]));
   const discoveredIds = new Set(periodMap.keys());
   const collectDate = dStr => {
     const clean = normalizeDateStr(dStr);
@@ -1359,11 +1505,15 @@ function reconcileBusinessPeriods(nowInput, opts = {}) {
   (db.transactions || []).forEach(t => collectDate(t.date));
   (db.extraShipments || []).forEach(x => collectDate(x.date));
   (db.debtNotes || []).forEach(d => collectDate(d.date));
+  (db.manualProfits || []).forEach(mp => collectDate(getManualProfitEffectiveDate(mp, orderMap)));
+  (db.ownerTransactions || []).forEach(t => collectDate(t.date));
+  (db.personalOrders || []).forEach(po => collectDate(po.date));
+  (db.warehouseSettlements || []).forEach(ws => collectDate(ws.date));
   (db.paymentRecords || []).forEach(p => collectDate(p.date));
   discoveredIds.add(curP.id);
 
   let changed = false;
-  const newlyClosed = [];
+  const newlyOpenedPast = [];
 
   discoveredIds.forEach(pid => {
     const [startDate, endDate] = pid.split('_');
@@ -1372,38 +1522,57 @@ function reconcileBusinessPeriods(nowInput, opts = {}) {
     const existing = periodMap.get(pid);
 
     if (pInfo.endDate < curP.startDate) {
-      // Kỳ đã kết thúc qua 00:00 ngày 26 -> tự động chốt và bảo toàn snapshot cuối kỳ
-      if (!existing || existing.status !== 'closed' || !existing.snapshot) {
-        const nextP = getNextBusinessPeriod(pInfo);
-        const snap = computeBusinessPeriodSnapshot(pInfo);
-        const closedObj = {
+      // Kỳ cũ đã qua ngày 26: chỉ giữ khóa nếu Admin ĐÃ CHỐT THỦ CÔNG
+      if (existing && isPeriodManuallyClosed(existing)) {
+        if (existing.periodName !== pInfo.periodName || existing.label !== pInfo.label) {
+          periodMap.set(pInfo.id, {
+            ...existing,
+            periodName: pInfo.periodName,
+            label: pInfo.label,
+            shortLabel: pInfo.shortLabel
+          });
+          changed = true;
+        }
+        return;
+      }
+      // Chuyển các kỳ cũ chưa chốt (hoặc bản auto-close cũ chưa có manualClosed) sang CHƯA CHỐT ('open')
+      if (!existing || existing.status !== 'open' || existing.manualClosed || existing.periodName !== pInfo.periodName || existing.label !== pInfo.label) {
+        periodMap.set(pInfo.id, {
           id: pInfo.id,
+          periodName: pInfo.periodName,
           label: pInfo.label,
           shortLabel: pInfo.shortLabel,
           startDate: pInfo.startDate,
           endDate: pInfo.endDate,
-          status: 'closed',
-          closedAt: `00:00:00 - ${dateText(nextP.startDate)} (${APP_TIMEZONE})`,
-          closedAtMs: Date.now(),
-          snapshot: snap,
+          status: 'open',
+          manualClosed: false,
+          closedAt: '',
+          closedAtMs: 0,
+          closedBy: '',
+          snapshot: null,
           adjustments: Array.isArray(existing?.adjustments) ? existing.adjustments : [],
-          updatedAtMs: Date.now()
-        };
-        periodMap.set(pInfo.id, closedObj);
-        newlyClosed.push(pInfo.label);
+          updatedAtMs: existing?.updatedAtMs ? Math.max(Date.now(), Number(existing.updatedAtMs) + 1) : Date.now()
+        });
+        if (!existing) newlyOpenedPast.push(pInfo.periodName);
         changed = true;
       }
     } else if (pInfo.id === curP.id) {
-      if (!existing || existing.status !== 'active') {
+      if (existing && isPeriodManuallyClosed(existing)) {
+        return;
+      }
+      if (!existing || existing.status !== 'active' || existing.periodName !== curP.periodName || existing.label !== curP.label) {
         periodMap.set(curP.id, {
           id: curP.id,
+          periodName: curP.periodName,
           label: curP.label,
           shortLabel: curP.shortLabel,
           startDate: curP.startDate,
           endDate: curP.endDate,
           status: 'active',
+          manualClosed: false,
           closedAt: '',
           closedAtMs: 0,
+          closedBy: '',
           snapshot: null,
           adjustments: Array.isArray(existing?.adjustments) ? existing.adjustments : [],
           updatedAtMs: Date.now()
@@ -1422,16 +1591,13 @@ function reconcileBusinessPeriods(nowInput, opts = {}) {
   }
   lastActiveBizPeriodId = curP.id;
 
-  if (newlyClosed.length > 0 && !opts.silent) {
-    if (typeof saveAutoSnapshot === 'function') {
-      saveAutoSnapshot(`Tự động chốt kỳ ${newlyClosed.join(', ')}`, true);
-    }
-    addAuditLog('Tự động chốt kỳ 26', newlyClosed.join(', '), `Đã tự động chốt kỳ lúc 00:00 ngày 26 (${APP_TIMEZONE}) và mở ${curP.label} từ 0.`);
+  if (periodRolledOver && !opts.silent) {
+    addAuditLog('Chuyển kỳ kế toán mới', curP.periodName, `Đã tự động mở ${curP.label} (bắt đầu từ 0). Kỳ trước chuyển sang trạng thái CHƯA CHỐT để đối soát và chốt thủ công.`);
   }
   if ((changed || healedPay) && !opts.skipPersist) {
     persist({ skipSnapshot: true });
   }
-  return { currentPeriod: curP, newlyClosed, periodRolledOver, changed: changed || healedPay };
+  return { currentPeriod: curP, newlyClosed: [], newlyOpenedPast, periodRolledOver, changed: changed || healedPay };
 }
 
 function getSelectedBusinessPeriod() {
@@ -1439,30 +1605,201 @@ function getSelectedBusinessPeriod() {
   const list = Array.isArray(db.businessPeriods) ? db.businessPeriods : [];
   const found = list.find(p => p.id === selectedBusinessPeriodId) || list.find(p => p.id === curP.id);
   if (found) return found;
-  return { ...curP, status: 'active', closedAt: '', snapshot: null, adjustments: [] };
+  return { ...curP, status: 'active', manualClosed: false, closedAt: '', closedBy: '', snapshot: null, adjustments: [] };
 }
 
 function selectBusinessPeriod(periodId) {
   selectedBusinessPeriodId = periodId || getCurrentBusinessPeriod().id;
   periodMode = 'bizperiod';
+  incPeriodMode = 'bizperiod';
+  if (typeof OwnerFinance !== 'undefined' && typeof OwnerFinance.setPeriodMode === 'function') {
+    OwnerFinance.setPeriodMode('bizperiod', { skipRender: true });
+  }
   render();
 }
 
 function openBusinessPeriodOnDashboard(periodId) {
   selectedBusinessPeriodId = periodId || getCurrentBusinessPeriod().id;
   periodMode = 'bizperiod';
+  incPeriodMode = 'bizperiod';
   view = 'overview';
   document.querySelectorAll('.nav').forEach(n => n.classList.toggle('active', n.dataset.view === 'overview'));
   render();
+}
+
+function openClosePeriodModal(periodId = '') {
+  if (currentUserRole !== 'admin') {
+    alert('Chỉ Admin (Quản trị viên) mới có quyền chốt sổ kỳ kế toán.');
+    return false;
+  }
+  const targetId = periodId || getSelectedBusinessPeriod().id;
+  const p = (db.businessPeriods || []).find(x => x && x.id === targetId);
+  if (!p) {
+    toast('Không tìm thấy kỳ kế toán cần chốt sổ.');
+    return false;
+  }
+  if (isPeriodManuallyClosed(p)) {
+    toast(`🔒 ${p.periodName || p.label} đã được chốt sổ trước đó.`);
+    return false;
+  }
+
+  const snap = computeBusinessPeriodSnapshot(p);
+  const ownerSummary = (typeof OwnerFinance !== 'undefined')
+    ? (() => {
+        const prevTxs = (db.ownerTransactions || []).filter(t => t && isDateInPeriod(t.date, p));
+        const prevPos = (db.personalOrders || []).filter(po => po && isDateInPeriod(po.date, p));
+        return {
+          txCount: prevTxs.length,
+          orderCount: prevPos.length
+        };
+      })()
+    : { txCount: 0, orderCount: 0 };
+
+  const form = document.getElementById('recordForm');
+  if (form) {
+    form.reset();
+    form.dataset.kind = 'period_close_confirm';
+    form.dataset.id = p.id;
+  }
+  formDirty = false;
+  hideFormError();
+  document.getElementById('modalBox')?.classList.add('wide');
+  document.getElementById('modalTitle').textContent = `🔒 CHỐT SỔ KỲ KẾ TOÁN — ${p.periodName || p.label}`;
+  document.getElementById('modalSub').textContent = `Khoảng thời gian: ${dateText(p.startDate)} → ${dateText(p.endDate)} · Người thực hiện: ${getCurrentActorLabel()}`;
+  document.getElementById('deleteZone')?.classList.add('hidden');
+  document.getElementById('recordHistoryZone')?.classList.add('hidden');
+  document.getElementById('modalFooter')?.classList.add('hidden');
+  const previewEl = document.getElementById('calcPreviewZone');
+  if (previewEl) previewEl.innerHTML = '';
+
+  const fieldsEl = document.getElementById('formFields');
+  if (fieldsEl) {
+    fieldsEl.innerHTML = `<div class="full wh-bulk-confirm-card">
+      <div class="ap-close-summary-grid">
+        <div class="wh-bulk-kpi">
+          <span>Tổng doanh thu (Phải thu khách / Đã thực thu)</span>
+          <strong>${money(snap.totalBilledCustomer)} ₫</strong>
+          <small>Thực thu trong kỳ: +${money(snap.totalCollectedFromCustomer)} ₫${snap.debtRecoveryIn > 0 ? ` (thu nợ cũ: +${money(snap.debtRecoveryIn)} ₫)` : ''}</small>
+        </div>
+        <div class="wh-bulk-kpi">
+          <span>Tổng chi phí (Chi &amp; chuyển ra / Chi phát sinh)</span>
+          <strong class="expense-color">${money(snap.totalTransferredOut)} ₫</strong>
+          <small>Chi phát sinh tính lãi: −${money(snap.totalIncidentalExpense)} ₫</small>
+        </div>
+        <div class="wh-bulk-kpi highlight">
+          <span>Tổng lợi nhuận thực tế (Tự động + Tự ghi)</span>
+          <strong>${snap.netProfit >= 0 ? '+' : ''}${money(snap.netProfit)} ₫</strong>
+          <small>Lợi nhuận tự động: ${snap.autoNetProfit >= 0 ? '+' : ''}${money(snap.autoNetProfit)} ₫ · Tổng lãi tự ghi: +${money(snap.manualProfitTotal)} ₫</small>
+        </div>
+        <div class="wh-bulk-kpi">
+          <span>Tổng công nợ (Phát sinh kỳ này / Chốt cuối kỳ)</span>
+          <strong class="${snap.periodNewCustomerDebt > 0 ? 'amber-color' : 'income-color'}">${money(snap.periodNewCustomerDebt)} ₫</strong>
+          <small>Nợ khách lũy kế chốt cuối kỳ: ${money(snap.endingCustomerDebt)} ₫ · Cước kho chưa trả kỳ này: ${money(snap.periodWarehouseUnpaid || 0)} ₫</small>
+        </div>
+        <div class="wh-bulk-kpi">
+          <span>Lưu lượng đơn trong kỳ</span>
+          <strong>${snap.totalTrafficOrders} đơn</strong>
+          <small>${snap.orderCount} Note đơn · ${snap.shipmentCount} Ký gửi · ${snap.purchaseCount} Mua hộ</small>
+        </div>
+        <div class="wh-bulk-kpi">
+          <span>Sổ thu chi lẻ &amp; Tài chính cá nhân cùng kỳ</span>
+          <strong>${snap.txCount} GD thu chi</strong>
+          <small>Thu lẻ: +${money(snap.txIn)} ₫ · Chi lẻ: −${money(snap.txOut)} ₫ · Cá nhân (tách biệt): ${ownerSummary.txCount} GD, ${ownerSummary.orderCount} đơn</small>
+        </div>
+      </div>
+      <div class="ap-close-confirm-warn">
+        “Bạn có chắc chắn muốn chốt sổ kỳ kế toán này không? Sau khi chốt, dữ liệu sẽ được lưu trữ và chuyển sang trạng thái chỉ xem.”
+      </div>
+      <div class="wh-bulk-choice-row">
+        <button type="button" class="btn ap-close-btn" id="confirmClosePeriodBtn" style="flex:1.2 1 200px;justify-content:center" onclick="confirmCloseBusinessPeriod('${esc(p.id)}')">🔒 XÁC NHẬN CHỐT SỔ</button>
+        <button type="button" class="btn wh-choice-cancel" id="cancelClosePeriodBtn" onclick="closeModal()">HỦY</button>
+      </div>
+    </div>`;
+  }
+  document.getElementById('modal')?.classList.add('open');
+  return true;
+}
+
+function confirmCloseBusinessPeriod(periodId = '') {
+  if (currentUserRole !== 'admin') {
+    alert('Chỉ Admin (Quản trị viên) mới có quyền chốt sổ kỳ kế toán.');
+    return { ok: false, reason: 'FORBIDDEN' };
+  }
+  const targetId = periodId || getSelectedBusinessPeriod().id;
+  if (!Array.isArray(db.businessPeriods)) db.businessPeriods = [];
+  if (!Array.isArray(db.periodCloseHistory)) db.periodCloseHistory = [];
+  const p = db.businessPeriods.find(x => x && x.id === targetId);
+  if (!p) {
+    toast('Không tìm thấy kỳ kế toán để chốt sổ.');
+    return { ok: false, reason: 'NOT_FOUND' };
+  }
+  if (isPeriodManuallyClosed(p)) {
+    toast(`🔒 ${p.periodName || p.label} đã được chốt sổ trước đó.`);
+    return { ok: false, reason: 'ALREADY_CLOSED' };
+  }
+
+  saveAutoSnapshot(`Trước khi chốt sổ ${p.periodName || p.label}`, true);
+  const nowMs = Date.now();
+  const closedAt = `${nowStamp(true)} (${APP_TIMEZONE})`;
+  const closedBy = getCurrentActorLabel();
+  const snap = computeBusinessPeriodSnapshot(p);
+
+  p.status = 'closed';
+  p.manualClosed = true;
+  p.closedAt = closedAt;
+  p.closedAtMs = nowMs;
+  p.closedBy = closedBy;
+  p.snapshot = snap;
+  p.updatedAtMs = nowMs;
+
+  const historyEntry = {
+    id: 'pch_' + makeId(),
+    periodId: p.id,
+    periodName: p.periodName || p.label,
+    label: p.label,
+    startDate: p.startDate,
+    endDate: p.endDate,
+    closedAt,
+    closedAtMs: nowMs,
+    closedBy,
+    totalRevenue: snap.totalBilledCustomer,
+    totalCollected: snap.totalCollectedFromCustomer,
+    totalExpense: snap.totalTransferredOut,
+    totalProfit: snap.netProfit,
+    autoProfit: snap.autoNetProfit,
+    manualProfit: snap.manualProfitTotal || 0,
+    totalDebt: snap.periodNewCustomerDebt,
+    endingCustomerDebt: snap.endingCustomerDebt,
+    endingWarehouseDebt: snap.endingWarehouseDebt,
+    periodWarehouseUnpaid: snap.periodWarehouseUnpaid || 0,
+    orderCount: snap.orderCount,
+    totalTrafficOrders: snap.totalTrafficOrders,
+    updatedAtMs: nowMs
+  };
+  db.periodCloseHistory.unshift(historyEntry);
+
+  addAuditLog(
+    'Chốt sổ kỳ kế toán',
+    p.periodName || p.label,
+    `Chốt sổ thủ công bởi ${closedBy} lúc ${closedAt} · Doanh thu ${money(snap.totalBilledCustomer)} ₫ · Lợi nhuận ${money(snap.netProfit)} ₫ · Công nợ kỳ ${money(snap.periodNewCustomerDebt)} ₫`
+  );
+
+  if (!persist({ skipSnapshot: true })) {
+    return { ok: false, reason: 'PERSIST_FAILED' };
+  }
+  closeModal();
+  render();
+  toast(`🔒 Đã chốt sổ ${p.periodName || p.label} thành công! Dữ liệu chuyển sang chế độ chỉ xem.`);
+  return { ok: true, period: p, historyEntry };
 }
 
 function startPeriodCloseWatcher() {
   if (periodWatcherTimer) clearInterval(periodWatcherTimer);
   periodWatcherTimer = setInterval(() => {
     const res = reconcileBusinessPeriods();
-    if (res.newlyClosed.length > 0 || res.periodRolledOver) {
+    if (res.periodRolledOver) {
       render();
-      toast(`📅 Đã tự động chốt kỳ và bắt đầu ${res.currentPeriod.label} từ 0!`);
+      toast(`📅 Đã chuyển sang ${res.currentPeriod.periodName} (dữ liệu bắt đầu từ 0). Kỳ cũ chuyển sang CHƯA CHỐT để đối soát.`);
     }
   }, 30000);
 }
@@ -1559,6 +1896,7 @@ function calcPeriodFinancials(filterSpec = '') {
   let orderExtraCostTotal = 0;
   let manualProfitTotal = 0;
   let periodNewCustomerDebt = 0;
+  let periodWarehouseUnpaid = 0;
 
   orders.forEach(o => {
     const m = calcOrderMetrics(o);
@@ -1578,6 +1916,10 @@ function calcPeriodFinancials(filterSpec = '') {
     orderExtraCostTotal += m.extraCost;
     manualProfitTotal += m.manualProfit;
     periodNewCustomerDebt += calcOrderDebtAsOf(o, asOfDate);
+    const whUnpaidAsOfOrder = asOfDate
+      ? (!o.warehousePaid || (o.warehousePaidDate && o.warehousePaidDate > asOfDate))
+      : !o.warehousePaid;
+    periodWarehouseUnpaid += whUnpaidAsOfOrder ? m.shipCost : 0;
   });
 
   // Cộng tiền trả cước kho của đơn kỳ trước nếu thực trả vào kỳ này
@@ -1692,6 +2034,7 @@ function calcPeriodFinancials(filterSpec = '') {
     totalTransferredOut,
     orderCommittedOut: orderCommittedOut + txOut,
     periodNewCustomerDebt,
+    periodWarehouseUnpaid,
     allWarehouseUnpaid,
     allCustomerDebt,
     allPartnerUnpaid,
@@ -1716,21 +2059,21 @@ function calcPeriodFinancials(filterSpec = '') {
 // ============================================================================
 function renderCoreUiWidgets(chartStats, allStats, chartPeriodLabel, allPendingCount, periodObj = null, filterSpec = null) {
   const hideProfit = currentUserRole === 'warehouse';
-  const isClosedView = Boolean(periodObj && periodObj.status === 'closed' && periodObj.snapshot);
+  const isClosedView = isPeriodManuallyClosed(periodObj) && Boolean(periodObj.snapshot);
   const packCount = (db.orderNotes || []).filter(o =>
     o.status !== 'Đã hủy' &&
     matchesDateFilter(o.date, filterSpec) &&
     (parseNum(o.packCharge) > 0 || (o.packagingType && o.packagingType !== 'Tiêu chuẩn (Miễn phí)'))
   ).length;
 
-  const debtMainVal = isClosedView ? periodObj.snapshot.endingCustomerDebt : allStats.allCustomerDebt;
+  const debtMainVal = isClosedView ? periodObj.snapshot.periodNewCustomerDebt : (chartStats.periodNewCustomerDebt || 0);
   const debtMainLabel = isClosedView
-    ? `📥 Phải thu khách chốt cuối kỳ (${dateText(periodObj.endDate)})`
-    : '📥 Khách còn nợ phải thu (Thực tế)';
+    ? `📥 Công nợ phát sinh (${esc(periodObj.periodName || chartPeriodLabel)})`
+    : `📥 Công nợ kỳ này (${esc(chartPeriodLabel)})`;
   const oldDebtCarry = Math.max(0, allStats.allCustomerDebt - (chartStats.periodNewCustomerDebt || 0));
   const debtSubText = isClosedView
-    ? `Phát sinh trong kỳ: ${money(periodObj.snapshot.periodNewCustomerDebt)} ₫ · Nợ hiện tại: ${money(allStats.allCustomerDebt)} ₫`
-    : `Phát sinh kỳ này: ${money(chartStats.periodNewCustomerDebt)} ₫ · Kỳ trước chuyển sang: ${money(oldDebtCarry)} ₫`;
+    ? `Nợ chốt cuối kỳ: ${money(periodObj.snapshot.endingCustomerDebt)} ₫ · Lũy kế hiện tại: ${money(allStats.allCustomerDebt)} ₫`
+    : `Tổng nợ lũy kế các kỳ: ${money(allStats.allCustomerDebt)} ₫${oldDebtCarry > 0 ? ` (kỳ trước: ${money(oldDebtCarry)} ₫)` : ''}`;
 
   const cashSubText = chartStats.debtRecoveryIn > 0
     ? `Thu nợ kỳ trước: +${shortMoney(chartStats.debtRecoveryIn)} ₫ · Chi/Chuyển ra: −${shortMoney(chartStats.totalTransferredOut)} ₫`
@@ -2368,6 +2711,10 @@ function quickStatus(kind, id, newStatus) {
     db.purchases;
   const item = (list || []).find(x => x.id === id);
   if (!item) return;
+  if (guardClosedPeriodWrite(item.date, 'đổi trạng thái bản ghi thuộc kỳ đã chốt')) {
+    render();
+    return;
+  }
   const oldStatus = item.status;
   if (oldStatus === newStatus) return;
   const stamp = nowStamp();
@@ -2432,6 +2779,7 @@ function quickStatus(kind, id, newStatus) {
 function settleOrderDebt(id, targetType) {
   const o = db.orderNotes.find(x => x.id === id);
   if (!o) return;
+  if (guardClosedPeriodWrite(o.date, 'cập nhật thanh toán đơn hàng thuộc kỳ đã chốt')) return;
   const m = calcOrderMetrics(o);
   const stamp = nowStamp();
   const payDate = dateKey();
@@ -2532,12 +2880,13 @@ function resolveOrderWaybill(o) {
   return '';
 }
 
-function getEligibleUnpaidWarehouseOrders() {
+function getEligibleUnpaidWarehouseOrders(periodObj = null) {
   const seenIds = new Set();
   const result = [];
   (db.orderNotes || []).forEach(o => {
     if (!o || !o.id || seenIds.has(o.id)) return;
     seenIds.add(o.id);
+    if (periodObj && !isDateInPeriod(o.date, periodObj)) return;
     if (o.status === 'Đã hủy') return;
     if (o.warehousePaid) return;
     const m = calcOrderMetrics(o);
@@ -2554,7 +2903,7 @@ function getEligibleUnpaidWarehouseOrders() {
   return result;
 }
 
-function calcWarehouseCostStats() {
+function calcWarehouseCostStats(periodObj = null) {
   const seenIds = new Set();
   let unpaidCount = 0;
   let unpaidTotal = 0;
@@ -2564,6 +2913,7 @@ function calcWarehouseCostStats() {
   (db.orderNotes || []).forEach(o => {
     if (!o || !o.id || seenIds.has(o.id)) return;
     seenIds.add(o.id);
+    if (periodObj && !isDateInPeriod(o.date, periodObj)) return;
     if (o.status === 'Đã hủy') return;
     const cost = Math.max(0, Math.round(parseNum(o.shipCost)));
     if (cost <= 0) return;
@@ -2594,7 +2944,7 @@ function nextWarehouseBatchCode(dateStr = dateKey()) {
 }
 
 function renderWarehouseBulkSettleModalBody() {
-  const eligible = getEligibleUnpaidWarehouseOrders();
+  const eligible = getEligibleUnpaidWarehouseOrders(getSelectedBusinessPeriod());
   const totalOrders = eligible.length;
   const totalAmount = eligible.reduce((sum, x) => sum + x.shipCost, 0);
   const fieldsEl = document.getElementById('formFields');
@@ -2687,7 +3037,10 @@ function renderWarehouseBulkSettleModalBody() {
 }
 
 function openWarehouseBulkSettleModal(mode = 'confirm') {
-  const eligible = getEligibleUnpaidWarehouseOrders();
+  if (guardClosedPeriodWrite(undefined, 'tất toán cước kho hàng loạt trong kỳ đã chốt')) {
+    return false;
+  }
+  const eligible = getEligibleUnpaidWarehouseOrders(getSelectedBusinessPeriod());
   if (eligible.length === 0) {
     toast('✓ Hiện tất cả các đơn đều đã thanh toán cước kho!');
     return false;
@@ -2729,10 +3082,13 @@ function toggleWarehouseBatchDetail(batchId) {
 
 function executeBulkWarehouseSettlement(opts = {}) {
   hideFormError();
+  if (guardClosedPeriodWrite(undefined, 'tất toán cước kho hàng loạt trong kỳ đã chốt')) {
+    return { ok: false, reason: 'PERIOD_CLOSED' };
+  }
   if (!Array.isArray(db.warehouseSettlements)) db.warehouseSettlements = [];
 
   // Kiểm tra lại trạng thái thanh toán của từng đơn ngay trước khi thực thi + khử trùng ID
-  const eligible = getEligibleUnpaidWarehouseOrders();
+  const eligible = getEligibleUnpaidWarehouseOrders(opts.scopeAll ? null : getSelectedBusinessPeriod());
   if (eligible.length === 0) {
     closeModal();
     toast('Không có đơn hàng nào chưa thanh toán cước kho để tất toán.');
@@ -2963,6 +3319,7 @@ function renderWarehouseDebtRowsHtml(entries) {
     }
     return '<div class="empty"><p>✓ Đã thanh toán hết tiền cước kho.</p></div>';
   }
+  const isWhLocked = isSelectedPeriodClosed();
   return entries.map(({ order: o, shipCost, orderCode, waybill }) => {
     const normPlat = normalizePlatformName(o.platform);
     const pkg = Math.max(1, Math.round(parseNum(o.packages) || 1));
@@ -2985,15 +3342,15 @@ function renderWarehouseDebtRowsHtml(entries) {
         </div>
       </div>
       <div class="todo-right">
-        <button type="button" class="iconbtn primary-tint" onclick="settleOrderDebt('${o.id}','warehouse')">Đã trả cước kho</button>
-        <button type="button" class="iconbtn" onclick="editRecord('order','${o.id}')">Sửa</button>
+        ${!isWhLocked ? `<button type="button" class="iconbtn primary-tint" onclick="settleOrderDebt('${o.id}','warehouse')">Đã trả cước kho</button>` : ''}
+        <button type="button" class="iconbtn" onclick="editRecord('order','${o.id}')">${isWhLocked ? '👁 Xem' : 'Sửa'}</button>
       </div>
     </div>`;
   }).join('');
 }
 
 function updateWarehouseDebtPanelUI() {
-  const allEligible = getEligibleUnpaidWarehouseOrders();
+  const allEligible = getEligibleUnpaidWarehouseOrders(getSelectedBusinessPeriod());
   const filtered = getFilteredUnpaidWarehouseOrders(allEligible);
   const filtSum = summarizeWarehouseDebtEntries(filtered);
   const listEl = document.getElementById('whDebtListArea');
@@ -3043,7 +3400,7 @@ function clearWarehouseDebtFilters() {
 }
 
 function openWarehouseExcelExportModal() {
-  const allEligible = getEligibleUnpaidWarehouseOrders();
+  const allEligible = getEligibleUnpaidWarehouseOrders(getSelectedBusinessPeriod());
   const filtered = getFilteredUnpaidWarehouseOrders(allEligible);
   const allSum = summarizeWarehouseDebtEntries(allEligible);
   const filtSum = summarizeWarehouseDebtEntries(filtered);
@@ -3123,7 +3480,7 @@ function openWarehouseExcelExportModal() {
 
 function exportWarehouseDebtExcel(scope = 'all', opts = {}) {
   const mode = scope === 'filtered' ? 'filtered' : 'all';
-  const allEligible = getEligibleUnpaidWarehouseOrders();
+  const allEligible = getEligibleUnpaidWarehouseOrders(opts.scopeAll ? null : getSelectedBusinessPeriod());
   const targetEntries = mode === 'filtered' ? getFilteredUnpaidWarehouseOrders(allEligible) : allEligible;
 
   if (targetEntries.length === 0) {
@@ -3211,6 +3568,7 @@ function sameCustomer(rec, cust) {
 function settleDebtNote(id) {
   const item = (db.debtNotes || []).find(x => x.id === id);
   if (!item) return;
+  if (guardClosedPeriodWrite(item.date, 'thu khoản ghi nợ thuộc kỳ đã chốt')) return;
   const amt = Math.round(parseNum(item.amount));
   const prevPaid = getDebtNoteCurrentPaid(item);
   const delta = Math.max(0, amt - prevPaid);
@@ -3242,6 +3600,7 @@ function settleDebtNote(id) {
 function deleteDebtNote(id) {
   const item = (db.debtNotes || []).find(x => x.id === id);
   if (!item) return;
+  if (guardClosedPeriodWrite(item.date, 'xóa khoản ghi nợ thuộc kỳ đã chốt')) return;
   if (!confirm(`Xóa khoản Ghi nợ riêng "${item.reason || ''}" (${money(item.amount)} ₫) của khách ${item.customer || ''}?`)) return;
   saveAutoSnapshot(`Trước khi xóa ghi nợ riêng ${item.customer || ''}`, true);
   recordClosedPeriodAdjustment(item.date, 'Xóa ghi nợ riêng kỳ đã chốt', item.customer || 'Ghi nợ riêng', `Đã xóa ${item.reason || ''} (${money(item.amount)} ₫)`);
@@ -3278,6 +3637,7 @@ function promptPartialDebtPay(kind, id) {
     toast('Khoản này đã được thu đủ rồi.');
     return;
   }
+  if (guardClosedPeriodWrite(target.date, 'thu bớt công nợ thuộc kỳ đã chốt')) return;
   const raw = prompt(`Nhập số tiền khách vừa thanh toán thêm cho "${label}"\n(Đang còn nợ: ${money(rem)} ₫):`, String(rem));
   if (raw === null) return;
   const payAmt = Math.round(parseNum(raw));
@@ -3344,6 +3704,7 @@ function settleAllCustomerDebts(custKey) {
     toast('Khách hàng này không còn khoản nợ nào.');
     return;
   }
+  if (guardClosedPeriodWrite(undefined, 'thu hồi toàn bộ công nợ trong kỳ đã chốt')) return;
   if (!confirm(`Xác nhận đã thu đủ TẤT CẢ công nợ của khách "${c.customer}"?\nTổng thực thu: +${money(total)} ₫ (${unpaidOrders.length} đơn + ${unpaidNotes.length} ghi nợ riêng + ${unpaidExtras.length} ship PS)`)) {
     return;
   }
@@ -3546,10 +3907,12 @@ function updateTableResults() {
   }
 }
 
-function getPendingItems() {
+function getPendingItems(periodObj = null) {
+  const matchP = d => (!periodObj || isDateInPeriod(d, periodObj));
   const pendingOrders = (db.orderNotes || [])
     .filter(o => {
       if (o.status === 'Đã hủy') return false;
+      if (!matchP(o.date)) return false;
       const m = calcOrderMetrics(o);
       const hasDebt = m.customerDebt > 0 || m.warehouseDebt > 0;
       return !['Đã giao khách', 'Hoàn tất / Đã tất toán'].includes(o.status) || hasDebt;
@@ -3566,15 +3929,15 @@ function getPendingItems() {
     });
 
   const pendingBuy = (db.purchases || [])
-    .filter(o => !['Đặt hàng thành công', 'Đã hủy'].includes(o.status))
+    .filter(o => matchP(o.date) && !['Đặt hàng thành công', 'Đã hủy'].includes(o.status))
     .map(o => ({ ...o, kind: 'purchase', kindLabel: 'Mua hộ', urgent: ['Chờ xác nhận', 'Chờ báo giá', 'Chờ thanh toán', 'Đã thanh toán'].includes(o.status) }));
 
   const pendingShip = (db.shipments || [])
-    .filter(o => o.status !== 'Đã giao khách')
+    .filter(o => matchP(o.date) && o.status !== 'Đã giao khách')
     .map(o => ({ ...o, kind: 'shipment', kindLabel: 'Ký gửi', urgent: o.status === 'Đã về kho Việt Nam' || o.status === 'Chờ người bán gửi' }));
 
   const pendingDebtNotes = (db.debtNotes || [])
-    .filter(d => getDebtNoteRemaining(d) > 0)
+    .filter(d => matchP(d.date) && getDebtNoteRemaining(d) > 0)
     .map(d => ({
       ...d,
       kind: 'debtnote',
@@ -3584,7 +3947,7 @@ function getPendingItems() {
     }));
 
   const pendingExtraShips = (db.extraShipments || [])
-    .filter(x => !isExtraShipLinkedToOrder(x) && Math.max(0, Math.round(parseNum(x.amount)) - getExtraCurrentPaid(x)) > 0)
+    .filter(x => matchP(x.date) && !isExtraShipLinkedToOrder(x) && Math.max(0, Math.round(parseNum(x.amount)) - getExtraCurrentPaid(x)) > 0)
     .map(x => ({
       ...x,
       kind: 'extraship',
@@ -3687,29 +4050,41 @@ function openRoleModal() {
 // ============================================================================
 function render() {
   refreshCustomerDatalist();
+  const activeBp = getSelectedBusinessPeriod();
+  const isLockedBp = isPeriodManuallyClosed(activeBp);
+  const orderMapForRender = new Map((db.orderNotes || []).map(o => [o.id, o]));
   const customerCount = uniqueCustomers().length;
-  const pendingAll = getPendingItems();
+  const pendingAll = getPendingItems(activeBp);
   const pendingTotal = pendingAll.length;
 
-  const unpaidOrderDebtsCount = (db.orderNotes || []).filter(o => o.status !== 'Đã hủy' && calcOrderMetrics(o).customerDebt > 0).length;
-  const unpaidManualDebtsCount = (db.debtNotes || []).filter(d => getDebtNoteRemaining(d) > 0).length;
-  const unpaidUnlinkedExtraCount = (db.extraShipments || []).filter(x => !isExtraShipLinkedToOrder(x) && Math.max(0, Math.round(parseNum(x.amount)) - getExtraCurrentPaid(x)) > 0).length;
+  const ordersInBp = (db.orderNotes || []).filter(o => isDateInPeriod(o.date, activeBp));
+  const shipsInBp = (db.shipments || []).filter(s => isDateInPeriod(s.date, activeBp));
+  const buysInBp = (db.purchases || []).filter(p => isDateInPeriod(p.date, activeBp));
+  const extrasInBp = (db.extraShipments || []).filter(x => isDateInPeriod(x.date, activeBp));
+  const debtNotesInBp = (db.debtNotes || []).filter(d => isDateInPeriod(d.date, activeBp));
+  const manualProfitsInBp = (db.manualProfits || []).filter(mp => isDateInPeriod(getManualProfitEffectiveDate(mp, orderMapForRender), activeBp));
+  const ownerTxInBp = (db.ownerTransactions || []).filter(t => t && isDateInPeriod(t.date, activeBp));
+  const personalOrdersInBp = (db.personalOrders || []).filter(po => po && isDateInPeriod(po.date, activeBp));
+
+  const unpaidOrderDebtsCount = ordersInBp.filter(o => o.status !== 'Đã hủy' && calcOrderMetrics(o).customerDebt > 0).length;
+  const unpaidManualDebtsCount = debtNotesInBp.filter(d => getDebtNoteRemaining(d) > 0).length;
+  const unpaidUnlinkedExtraCount = extrasInBp.filter(x => !isExtraShipLinkedToOrder(x) && Math.max(0, Math.round(parseNum(x.amount)) - getExtraCurrentPaid(x)) > 0).length;
   const openCustomerDebtsCount = unpaidOrderDebtsCount + unpaidManualDebtsCount + unpaidUnlinkedExtraCount;
 
-  const debtRecordsCount = (db.orderNotes || []).filter(o => {
+  const debtRecordsCount = ordersInBp.filter(o => {
     if (o.status === 'Đã hủy') return false;
     const m = calcOrderMetrics(o);
     return m.customerDebt > 0 || m.warehouseDebt > 0;
   }).length + unpaidManualDebtsCount + unpaidUnlinkedExtraCount;
 
-  document.getElementById('orderCount').textContent = (db.orderNotes || []).length;
-  document.getElementById('shipCount').textContent = (db.shipments || []).length;
-  document.getElementById('buyCount').textContent = (db.purchases || []).length;
+  document.getElementById('orderCount').textContent = ordersInBp.length;
+  document.getElementById('shipCount').textContent = shipsInBp.length;
+  document.getElementById('buyCount').textContent = buysInBp.length;
   document.getElementById('custCount').textContent = customerCount;
 
   const incCountEl = document.getElementById('incCount');
   if (incCountEl) {
-    incCountEl.textContent = (db.extraShipments || []).length + (db.packagingCatalog || []).length;
+    incCountEl.textContent = extrasInBp.length + (db.packagingCatalog || []).filter(pk => isDateInPeriod(pk.date, activeBp)).length;
   }
 
   document.querySelectorAll('.topnav-link').forEach(n => {
@@ -3742,14 +4117,14 @@ function render() {
 
   const sideProfitNoteEl = document.getElementById('sideProfitNoteCount');
   if (sideProfitNoteEl) {
-    const mpCount = (db.manualProfits || []).length;
+    const mpCount = manualProfitsInBp.length;
     sideProfitNoteEl.textContent = mpCount;
     sideProfitNoteEl.classList.toggle('hidden', mpCount === 0);
   }
 
   const ownerFinCountEl = document.getElementById('ownerFinCount');
   if (ownerFinCountEl) {
-    const ofCount = (db.ownerTransactions || []).length + (db.personalOrders || []).length;
+    const ofCount = ownerTxInBp.length + personalOrdersInBp.length;
     ownerFinCountEl.textContent = ofCount;
     ownerFinCountEl.classList.toggle('hidden', ofCount === 0);
   }
@@ -3806,61 +4181,69 @@ function render() {
   document.getElementById('pageDesc').textContent = (titles[view] || titles.overview)[1];
 
   const actionsEl = document.getElementById('pageActions');
+  const lockAttr = isLockedBp ? ` disabled title="Kỳ đã chốt sổ — chỉ xem"` : '';
   if (view === 'overview') {
-    actionsEl.innerHTML = `
-      <button type="button" class="btn" onclick="openNew('debtnote')">📝 Ghi nợ riêng</button>
-      ${currentUserRole !== 'warehouse' ? `<button type="button" class="btn" onclick="openNew('profitnote')">💰 Tự ghi lãi đơn</button>` : ''}
-      <button type="button" class="btn" onclick="openNew('shipment')">＋ Đơn ký gửi</button>
-      <button id="addBtn" type="button" class="btn primary" onclick="openNew('order')">＋ Tạo Note đơn mới</button>
-    `;
+    actionsEl.innerHTML = isLockedBp
+      ? `<button type="button" class="btn" onclick="selectBusinessPeriod('${esc(getCurrentBusinessPeriod().id)}')">↩ Về kỳ hiện tại</button>
+         <button id="addBtn" type="button" class="btn"${lockAttr}>🔒 Kỳ đã chốt (Chỉ xem)</button>`
+      : `<button type="button" class="btn" onclick="openNew('debtnote')">📝 Ghi nợ riêng</button>
+         ${currentUserRole !== 'warehouse' ? `<button type="button" class="btn" onclick="openNew('profitnote')">💰 Tự ghi lãi đơn</button>` : ''}
+         <button type="button" class="btn" onclick="openNew('shipment')">＋ Đơn ký gửi</button>
+         <button id="addBtn" type="button" class="btn primary" onclick="openNew('order')">＋ Tạo Note đơn mới</button>`;
   } else if (view === 'orders') {
-    actionsEl.innerHTML = `
-      <button type="button" class="btn" onclick="openNew('debtnote')">📝 Ghi nợ riêng</button>
-      ${currentUserRole !== 'warehouse' ? `<button type="button" class="btn" onclick="openNew('profitnote')">💰 Tự ghi lãi đơn</button>` : ''}
-      <button type="button" class="btn" onclick="openNew('extraship')">＋ Cước ship phát sinh</button>
-      <button id="addBtn" type="button" class="btn primary" onclick="openNew('order')">＋ Tạo Note đơn mới</button>
-    `;
+    actionsEl.innerHTML = isLockedBp
+      ? `<button id="addBtn" type="button" class="btn"${lockAttr}>🔒 Kỳ đã chốt (Chỉ xem)</button>`
+      : `<button type="button" class="btn" onclick="openNew('debtnote')">📝 Ghi nợ riêng</button>
+         ${currentUserRole !== 'warehouse' ? `<button type="button" class="btn" onclick="openNew('profitnote')">💰 Tự ghi lãi đơn</button>` : ''}
+         <button type="button" class="btn" onclick="openNew('extraship')">＋ Cước ship phát sinh</button>
+         <button id="addBtn" type="button" class="btn primary" onclick="openNew('order')">＋ Tạo Note đơn mới</button>`;
   } else if (view === 'debts') {
-    actionsEl.innerHTML = `
-      <button type="button" class="btn" onclick="openNew('order')">＋ Tạo Note đơn</button>
-      <button id="addBtn" type="button" class="btn primary" onclick="openNew('debtnote')">＋ Ghi khoản nợ riêng</button>
-    `;
+    actionsEl.innerHTML = isLockedBp
+      ? `<button id="addBtn" type="button" class="btn"${lockAttr}>🔒 Kỳ đã chốt (Chỉ xem)</button>`
+      : `<button type="button" class="btn" onclick="openNew('order')">＋ Tạo Note đơn</button>
+         <button id="addBtn" type="button" class="btn primary" onclick="openNew('debtnote')">＋ Ghi khoản nợ riêng</button>`;
   } else if (view === 'profitnotes') {
-    actionsEl.innerHTML = `
-      <button type="button" class="btn" onclick="setView('orders',document.querySelector('[data-view=orders]'))">🧮 Bảng Note đơn</button>
-      <button id="addBtn" type="button" class="btn primary" onclick="openNew('profitnote')">＋ Tự ghi lãi đơn hàng</button>
-    `;
+    actionsEl.innerHTML = isLockedBp
+      ? `<button type="button" class="btn" onclick="setView('orders',document.querySelector('[data-view=orders]'))">🧮 Bảng Note đơn</button>
+         <button id="addBtn" type="button" class="btn"${lockAttr}>🔒 Kỳ đã chốt (Chỉ xem)</button>`
+      : `<button type="button" class="btn" onclick="setView('orders',document.querySelector('[data-view=orders]'))">🧮 Bảng Note đơn</button>
+         <button id="addBtn" type="button" class="btn primary" onclick="openNew('profitnote')">＋ Tự ghi lãi đơn hàng</button>`;
   } else if (view === 'incidentals') {
-    if (incTab === 'extraship') {
+    if (isLockedBp) {
+      actionsEl.innerHTML = `<button id="addBtn" type="button" class="btn"${lockAttr}>🔒 Kỳ đã chốt (Chỉ xem)</button>`;
+    } else if (incTab === 'extraship') {
       actionsEl.innerHTML = `<button id="addBtn" type="button" class="btn primary" onclick="openNew('extraship')">＋ Thêm Cước ship phát sinh</button>`;
     } else {
       const catNames = { wood: 'Đóng hộp gỗ', carton: 'Đóng hộp carton', shock: 'Chống sốc' };
       actionsEl.innerHTML = `<button id="addBtn" type="button" class="btn primary" onclick="openNewPackItem('${incTab}')">＋ Thêm SP ${catNames[incTab] || 'Đóng gói'}</button>`;
     }
   } else if (view === 'finance') {
-    actionsEl.innerHTML = `
-      <button type="button" class="btn" onclick="openNew('order')">＋ Note đơn</button>
-      <button id="addBtn" type="button" class="btn primary" onclick="openNew('finance')">＋ Ghi khoản thu / chi</button>
-    `;
+    actionsEl.innerHTML = isLockedBp
+      ? `<button id="addBtn" type="button" class="btn"${lockAttr}>🔒 Kỳ đã chốt (Chỉ xem)</button>`
+      : `<button type="button" class="btn" onclick="openNew('order')">＋ Note đơn</button>
+         <button id="addBtn" type="button" class="btn primary" onclick="openNew('finance')">＋ Ghi khoản thu / chi</button>`;
   } else if (view === 'ownerfinance') {
-    actionsEl.innerHTML = `
-      <button type="button" class="btn" onclick="OwnerFinance.openNewAccount()">🏦 Tài khoản</button>
-      <button type="button" class="btn" onclick="OwnerFinance.openNewPersonalOrder()">＋ Đơn hàng cá nhân</button>
-      <button id="addBtn" type="button" class="btn primary" onclick="OwnerFinance.openNewTx('capital_in')">＋ Ghi giao dịch cá nhân</button>
-    `;
+    actionsEl.innerHTML = isLockedBp
+      ? `<button type="button" class="btn" onclick="OwnerFinance.openNewAccount()">🏦 Tài khoản</button>
+         <button id="addBtn" type="button" class="btn"${lockAttr}>🔒 Kỳ đã chốt (Chỉ xem)</button>`
+      : `<button type="button" class="btn" onclick="OwnerFinance.openNewAccount()">🏦 Tài khoản</button>
+         <button type="button" class="btn" onclick="OwnerFinance.openNewPersonalOrder()">＋ Đơn hàng cá nhân</button>
+         <button id="addBtn" type="button" class="btn primary" onclick="OwnerFinance.openNewTx('capital_in')">＋ Ghi giao dịch cá nhân</button>`;
   } else if (view === 'customers') {
-    actionsEl.innerHTML = `
-      <button type="button" class="btn" onclick="openNew('debtnote')">📝 Ghi nợ riêng</button>
-      <button type="button" class="btn" onclick="openNew('shipment')">＋ Vận đơn ký gửi</button>
-      <button id="addBtn" type="button" class="btn primary" onclick="openNew('order')">＋ Note đơn cho khách</button>
-    `;
+    actionsEl.innerHTML = isLockedBp
+      ? `<button id="addBtn" type="button" class="btn"${lockAttr}>🔒 Kỳ đã chốt (Chỉ xem)</button>`
+      : `<button type="button" class="btn" onclick="openNew('debtnote')">📝 Ghi nợ riêng</button>
+         <button type="button" class="btn" onclick="openNew('shipment')">＋ Vận đơn ký gửi</button>
+         <button id="addBtn" type="button" class="btn primary" onclick="openNew('order')">＋ Note đơn cho khách</button>`;
   } else {
     const label = view === 'purchases' ? '＋ Thêm yêu cầu mua hộ' : '＋ Thêm đơn ký gửi';
     const kind = view === 'purchases' ? 'purchase' : 'shipment';
-    actionsEl.innerHTML = `<button id="addBtn" type="button" class="btn primary" onclick="openNew('${kind}')">${label}</button>`;
+    actionsEl.innerHTML = isLockedBp
+      ? `<button id="addBtn" type="button" class="btn"${lockAttr}>🔒 Kỳ đã chốt (Chỉ xem)</button>`
+      : `<button id="addBtn" type="button" class="btn primary" onclick="openNew('${kind}')">${label}</button>`;
   }
 
-  document.getElementById('content').innerHTML =
+  const subModuleHtml =
     view === 'overview' ? overviewPage() :
     view === 'orders' ? ordersPage() :
     view === 'debts' ? debtsPage() :
@@ -3872,6 +4255,11 @@ function render() {
     view === 'purchases' ? purchasesPage() :
     view === 'customers' ? customersPage() :
     overviewPage();
+
+  const needsContextBar = view !== 'overview' && view !== 'ownerfinance';
+  document.getElementById('content').innerHTML = needsContextBar
+    ? `${renderActivePeriodContextBar()}${subModuleHtml}`
+    : subModuleHtml;
 }
 
 function kpiCard(label, val, sub, icon, tone = 'blue', onClick = '') {
@@ -3888,51 +4276,128 @@ function kpiCard(label, val, sub, icon, tone = 'blue', onClick = '') {
 // ============================================================================
 // TRANG 1: DASHBOARD TỔNG QUAN (CHUẨN COREUI & CREATIVE TIM · CHỐT KỲ NGÀY 26)
 // ============================================================================
+function renderActivePeriodContextBar() {
+  const activeP = getSelectedBusinessPeriod();
+  const curP = getCurrentBusinessPeriod();
+  const meta = getPeriodStatusMeta(activeP);
+  const periods = (db.businessPeriods || []).length ? db.businessPeriods : [activeP];
+  const isClosed = meta.key === 'closed';
+  return `<div class="ap-context-bar is-${meta.key}" style="margin-bottom:14px">
+    <div class="ap-context-left">
+      <span class="ap-status-badge ${meta.cls}">${meta.badge}</span>
+      <strong>${esc(activeP.periodName || activeP.label)}</strong>
+      <span class="subline">(${dateText(activeP.startDate)} – ${dateText(activeP.endDate)})</span>
+      ${isClosed && activeP.closedAt ? `<span class="subline">· Chốt lúc ${esc(activeP.closedAt)}</span>` : ''}
+    </div>
+    <div class="ap-context-right">
+      <select class="select" style="padding:5px 9px;font-size:12.5px" aria-label="Chuyển kỳ kế toán" onchange="selectBusinessPeriod(this.value)">
+        ${periods.map(p => {
+          const pm = getPeriodStatusMeta(p);
+          return `<option value="${esc(p.id)}" ${p.id === activeP.id ? 'selected' : ''}>${pm.key === 'closed' ? '🔒 ' : pm.key === 'open' ? '⏳ ' : '● '}${esc(p.periodName || p.label)} — ${pm.label}</option>`;
+        }).join('')}
+      </select>
+      ${activeP.id !== curP.id ? `<button type="button" class="btn small" onclick="selectBusinessPeriod('${esc(curP.id)}')">↩ Về kỳ hiện tại</button>` : ''}
+      ${!isClosed && currentUserRole === 'admin' ? `<button type="button" class="btn small ap-close-btn" onclick="openClosePeriodModal('${esc(activeP.id)}')">🔒 Chốt sổ kỳ này</button>` : ''}
+    </div>
+  </div>`;
+}
+
 function renderBusinessPeriodBanner() {
   const curP = getCurrentBusinessPeriod();
   const activeP = getSelectedBusinessPeriod();
-  const periods = (db.businessPeriods || []).length ? db.businessPeriods : [activeP];
-  const isClosed = activeP.status === 'closed';
-  const nextCloseDate = dateText(getNextBusinessPeriod(curP).startDate);
-  const adjCount = Array.isArray(activeP.adjustments) ? activeP.adjustments.length : 0;
+  const allPeriods = (db.businessPeriods || []).length ? db.businessPeriods : [activeP];
+  const activeCount = allPeriods.filter(p => getPeriodStatusMeta(p).key === 'active').length;
+  const openCount = allPeriods.filter(p => getPeriodStatusMeta(p).key === 'open').length;
+  const closedCount = allPeriods.filter(p => getPeriodStatusMeta(p).key === 'closed').length;
+  const filteredPeriods = allPeriods.filter(p => periodListFilter === 'all' || getPeriodStatusMeta(p).key === periodListFilter);
+  const dropdownPeriods = filteredPeriods.some(p => p.id === activeP.id) ? filteredPeriods : [activeP, ...filteredPeriods];
 
-  return `<div class="biz-period-banner ${isClosed ? 'is-closed' : 'is-active'}">
-    <div class="biz-period-left">
-      <div class="biz-period-title-row">
-        <span class="biz-status-pill ${isClosed ? 'closed' : 'active'}">${isClosed ? '🔒 Kỳ đã chốt' : '● Đang hoạt động'}</span>
-        <strong>${esc(activeP.label)}</strong>
-        ${adjCount > 0 ? `<span class="biz-adj-pill" title="Có ghi nhận điều chỉnh sau khi chốt kỳ">⚠ ${adjCount} điều chỉnh sau chốt</span>` : ''}
+  const meta = getPeriodStatusMeta(activeP);
+  const isClosed = meta.key === 'closed';
+  const nextSwitchDate = dateText(getNextBusinessPeriod(curP).startDate);
+  const stats = (isClosed && activeP.snapshot)
+    ? activeP.snapshot
+    : calcPeriodFinancials({ startDate: activeP.startDate, endDate: activeP.endDate, periodId: activeP.id, asOfDate: '' });
+  const missingDateIssues = findRecordsWithInvalidPeriodDate();
+
+  return `<section class="ap-hub is-${meta.key}" aria-label="Quản lý kỳ kế toán">
+    <div class="ap-hub-top">
+      <div>
+        <div class="ap-hub-kicker">QUẢN LÝ KỲ KẾ TOÁN (CHU KỲ NGÀY 26)</div>
+        <div class="ap-hub-title-row" style="margin-top:4px">
+          <span class="ap-hub-period-name">${esc(activeP.periodName || activeP.label)}</span>
+          <span class="ap-status-badge ${meta.cls}">${meta.badge}</span>
+          <span class="code">${dateText(activeP.startDate)} → ${dateText(activeP.endDate)}</span>
+        </div>
+        <div class="ap-hub-sub">
+          ${isClosed
+            ? `Đã chốt sổ thủ công lúc <b>${esc(activeP.closedAt || '—')}</b>${activeP.closedBy ? ` bởi <b>${esc(activeP.closedBy)}</b>` : ''} · Dữ liệu ở chế độ <b>CHỈ XEM</b> và được bảo toàn nguyên vẹn.`
+            : meta.key === 'open'
+              ? `Kỳ đã kết thúc nhưng <b>CHƯA CHỐT SỔ</b> — bạn vẫn có thể xem, bổ sung, chỉnh sửa và đối soát trước khi bấm <b>CHỐT SỔ KỲ KẾ TOÁN</b>.`
+              : `Đang hoạt động · Tự động mở kỳ mới lúc <b>00:00 ngày ${esc(nextSwitchDate)}</b> (bắt đầu từ 0). Kỳ cũ <b>không tự động chốt sổ</b> cho đến khi bạn xác nhận.`}
+        </div>
       </div>
-      <div class="biz-period-sub">
-        ${isClosed
-          ? `Đã chốt lúc <b>${esc(activeP.closedAt || '00:00 ngày 26')}</b> · Dữ liệu lịch sử được bảo toàn nguyên vẹn (công nợ chưa thu vẫn chuyển tiếp sang kỳ hiện tại).`
-          : `Chu kỳ tự động chốt lúc <b>00:00 ngày ${esc(nextCloseDate)}</b> (Múi giờ ${APP_TIMEZONE}). Bộ đếm kỳ mới bắt đầu từ 0 · Công nợ chưa thu được bảo toàn xuyên kỳ.`}
-      </div>
-    </div>
-    <div class="biz-period-controls">
-      <label class="biz-period-select-wrap">
-        <span>Chọn kỳ xem:</span>
-        <select class="select biz-period-select" aria-label="Chọn kỳ kinh doanh chốt ngày 26" onchange="selectBusinessPeriod(this.value)">
-          ${periods.map(p => `<option value="${esc(p.id)}" ${p.id === activeP.id ? 'selected' : ''}>${p.status === 'active' ? '● ' : '🔒 '}${esc(p.label)}${p.status === 'active' ? ' (Hiện tại)' : ' (Đã chốt)'}</option>`).join('')}
+      <div class="ap-hub-controls">
+        <select class="select biz-period-select" id="dashboardPeriodSelect" aria-label="Chọn kỳ kế toán" onchange="selectBusinessPeriod(this.value)">
+          ${dropdownPeriods.map(p => {
+            const pm = getPeriodStatusMeta(p);
+            return `<option value="${esc(p.id)}" ${p.id === activeP.id ? 'selected' : ''}>${pm.key === 'closed' ? '🔒 ' : pm.key === 'open' ? '⏳ ' : '● '}${esc(p.periodName || p.label)} · ${dateText(p.startDate)}–${dateText(p.endDate)} (${pm.label})</option>`;
+          }).join('')}
         </select>
-      </label>
-      ${isClosed ? `<button type="button" class="btn small primary" onclick="selectBusinessPeriod('${esc(curP.id)}')">↩ Về kỳ hiện tại</button>` : ''}
-      <button type="button" class="btn small" onclick="openFinanceSubtab('periods')">📅 Lịch sử các kỳ (${periods.length})</button>
+        ${activeP.id !== curP.id ? `<button type="button" class="btn small" onclick="selectBusinessPeriod('${esc(curP.id)}')">↩ Kỳ hiện tại</button>` : ''}
+        ${!isClosed && currentUserRole === 'admin' ? `<button type="button" class="btn small ap-close-btn" id="openClosePeriodBtn" onclick="openClosePeriodModal('${esc(activeP.id)}')">🔒 CHỐT SỔ KỲ KẾ TOÁN</button>` : ''}
+        <button type="button" class="btn small" onclick="openFinanceSubtab('periods')">📜 Lịch sử chốt sổ (${(db.periodCloseHistory || []).length})</button>
+      </div>
     </div>
-  </div>`;
+
+    <div class="ap-filter-pills" role="group" aria-label="Lọc danh sách kỳ theo trạng thái">
+      <button type="button" class="chip ${periodListFilter === 'all' ? 'active' : ''}" onclick="periodListFilter='all';render()">Tất cả kỳ <span class="chip-count">${allPeriods.length}</span></button>
+      <button type="button" class="chip ${periodListFilter === 'active' ? 'active' : ''}" onclick="periodListFilter='active';render()">● Đang hoạt động <span class="chip-count">${activeCount}</span></button>
+      <button type="button" class="chip ${periodListFilter === 'open' ? 'active' : ''}" onclick="periodListFilter='open';render()">⏳ Chưa chốt <span class="chip-count">${openCount}</span></button>
+      <button type="button" class="chip ${periodListFilter === 'closed' ? 'active' : ''}" onclick="periodListFilter='closed';render()">🔒 Đã chốt <span class="chip-count">${closedCount}</span></button>
+    </div>
+
+    <div class="ap-kpi-strip">
+      <div class="ap-kpi-box">
+        <span>Tổng doanh thu kỳ</span>
+        <strong class="blue-color">${money(stats.totalBilledCustomer || 0)} ₫</strong>
+        <small>Đã thực thu: +${money(stats.totalCollectedFromCustomer || 0)} ₫</small>
+      </div>
+      <div class="ap-kpi-box">
+        <span>Tổng chi phí kỳ</span>
+        <strong class="expense-color">${money(stats.totalTransferredOut || 0)} ₫</strong>
+        <small>Chi phát sinh: −${money(stats.totalIncidentalExpense || 0)} ₫</small>
+      </div>
+      <div class="ap-kpi-box">
+        <span>Tổng lợi nhuận kỳ</span>
+        <strong class="${(stats.netProfit || 0) >= 0 ? 'income-color' : 'expense-color'}">${(stats.netProfit || 0) >= 0 ? '+' : ''}${money(stats.netProfit || 0)} ₫</strong>
+        <small>${(stats.manualProfitTotal || 0) > 0 ? `Gồm lãi tự ghi: +${money(stats.manualProfitTotal)} ₫` : `${stats.totalTrafficOrders || 0} đơn trong kỳ`}</small>
+      </div>
+      <div class="ap-kpi-box">
+        <span>Tổng công nợ kỳ</span>
+        <strong class="${(stats.periodNewCustomerDebt || 0) > 0 ? 'amber-color' : 'income-color'}">${money(stats.periodNewCustomerDebt || 0)} ₫</strong>
+        <small>${isClosed && activeP.closedAt ? `Chốt: ${esc(activeP.closedAt)}` : `Nợ cước kho kỳ này: ${money(stats.periodWarehouseUnpaid || 0)} ₫`}</small>
+      </div>
+    </div>
+
+    ${missingDateIssues.length > 0 ? `<div class="ap-missing-warn">
+      <span>⚠ Phát hiện <b>${missingDateIssues.length} bản ghi</b> thiếu hoặc sai ngày hạch toán — hệ thống giữ nguyên và KHÔNG tự suy đoán kỳ.</span>
+      <button type="button" class="btn small" onclick="openMissingDateRecordsModal()">Kiểm tra ngay →</button>
+    </div>` : ''}
+  </section>`;
 }
 
 function overviewPage() {
   const filterSpec = getActivePeriodFilter();
   const selectedPeriodObj = periodMode === 'bizperiod' ? getSelectedBusinessPeriod() : null;
   const allStats = calcPeriodFinancials('');
-  // Nếu đang xem kỳ đã chốt: dùng đúng snapshot bảo toàn của kỳ đó (vẫn cho phép đối chiếu với thực tế)
-  const chartStats = (selectedPeriodObj && selectedPeriodObj.status === 'closed' && selectedPeriodObj.snapshot)
+  // Nếu đang xem kỳ đã chốt thủ công: dùng đúng snapshot bất biến của kỳ đó
+  const chartStats = (isPeriodManuallyClosed(selectedPeriodObj) && selectedPeriodObj.snapshot)
     ? selectedPeriodObj.snapshot
     : calcPeriodFinancials(filterSpec);
   const chartPeriodLabel = getPeriodLabel(filterSpec);
 
-  const allPending = getPendingItems();
+  const allPending = getPendingItems(selectedPeriodObj);
   const hasAnyDebt = m => m.customerDebt > 0 || m.warehouseDebt > 0;
   const isDebtPending = x => (x.kind === 'order' && hasAnyDebt(x.metrics)) || x.kind === 'debtnote' || x.kind === 'extraship';
   const filteredPending = allPending.filter(x =>
@@ -3944,17 +4409,18 @@ function overviewPage() {
   );
   const debtOnlyCount = allPending.filter(isDebtPending).length;
   const recentLogs = (db.logs || []).slice(0, 6);
+  const periodWhUnpaid = chartStats.periodWarehouseUnpaid ?? calcWarehouseCostStats(selectedPeriodObj).unpaidTotal;
 
   const actionStrip = `<div class="dash-alert-strip">
     <button type="button" class="dash-alert-pill ${allPending.length > 0 ? 'warn' : 'ok'}" onclick="scrollToTasksPanel()">
       <span>${allPending.length > 0 ? '⚠' : '✓'}</span>
-      <b>${allPending.length} việc cần xử lý</b>
+      <b>${allPending.length} việc cần xử lý (${esc(selectedPeriodObj ? (selectedPeriodObj.periodName || chartPeriodLabel) : chartPeriodLabel)})</b>
       <small>${allPending.length > 0 ? '(Bấm xem danh sách Tasks ↓)' : 'Mọi việc đều gọn gàng'}</small>
     </button>
-    <button type="button" class="dash-alert-pill ${allStats.allWarehouseUnpaid > 0 ? 'payable' : 'ok'}" onclick="openFinanceSubtab('debts')">
+    <button type="button" class="dash-alert-pill ${periodWhUnpaid > 0 ? 'payable' : 'ok'}" onclick="openFinanceSubtab('debts')">
       <span>📤</span>
-      <b>Mình nợ cước kho phải trả: ${money(allStats.allWarehouseUnpaid)} ₫</b>
-      <small>${allStats.allWarehouseUnpaid > 0 ? '(Tách riêng với khách nợ · Bấm để trả kho →)' : '✓ Đã thanh toán hết'}</small>
+      <b>Mình nợ cước kho kỳ này: ${money(periodWhUnpaid)} ₫</b>
+      <small>${periodWhUnpaid > 0 ? '(Bấm để đối soát & trả kho →)' : '✓ Đã thanh toán hết trong kỳ'}</small>
     </button>
   </div>`;
 
@@ -4017,10 +4483,10 @@ function overviewPage() {
                 </div>
               </div>
               <div class="todo-right">
-                ${statusSelect('order', item.id, item.status, orderStages)}
-                ${m.customerDebt > 0 ? `<button type="button" class="iconbtn primary-tint" onclick="settleOrderDebt('${item.id}','customer')">Thu đủ</button>` : ''}
-                ${m.warehouseDebt > 0 ? `<button type="button" class="iconbtn" onclick="settleOrderDebt('${item.id}','warehouse')">Trả kho</button>` : ''}
-                <button type="button" class="iconbtn" onclick="editRecord('order','${item.id}')">Sửa</button>
+                ${isPeriodManuallyClosed(selectedPeriodObj) ? `<span class="status ${statusClass(item.status)}">${esc(item.status)}</span>` : statusSelect('order', item.id, item.status, orderStages)}
+                ${!isPeriodManuallyClosed(selectedPeriodObj) && m.customerDebt > 0 ? `<button type="button" class="iconbtn primary-tint" onclick="settleOrderDebt('${item.id}','customer')">Thu đủ</button>` : ''}
+                ${!isPeriodManuallyClosed(selectedPeriodObj) && m.warehouseDebt > 0 ? `<button type="button" class="iconbtn" onclick="settleOrderDebt('${item.id}','warehouse')">Trả kho</button>` : ''}
+                <button type="button" class="iconbtn" onclick="editRecord('order','${item.id}')">${isPeriodManuallyClosed(selectedPeriodObj) ? '👁 Xem' : 'Sửa'}</button>
               </div>
             </div>`;
           }
@@ -4044,10 +4510,10 @@ function overviewPage() {
                 </div>
               </div>
               <div class="todo-right">
-                ${statusSelect(item.kind, item.id, item.status, isManual ? debtNoteStatuses : extraShipStatuses)}
-                <button type="button" class="iconbtn primary-tint" onclick="${isManual ? `settleDebtNote('${item.id}')` : `settleExtraShip('${item.id}')`}">Thu đủ</button>
-                <button type="button" class="iconbtn" onclick="promptPartialDebtPay('${item.kind}','${item.id}')">Thu bớt</button>
-                <button type="button" class="iconbtn" onclick="editRecord('${item.kind}','${item.id}')">Sửa</button>
+                ${isPeriodManuallyClosed(selectedPeriodObj) ? `<span class="status ${statusClass(item.status)}">${esc(item.status)}</span>` : statusSelect(item.kind, item.id, item.status, isManual ? debtNoteStatuses : extraShipStatuses)}
+                ${!isPeriodManuallyClosed(selectedPeriodObj) ? `<button type="button" class="iconbtn primary-tint" onclick="${isManual ? `settleDebtNote('${item.id}')` : `settleExtraShip('${item.id}')`}">Thu đủ</button>
+                <button type="button" class="iconbtn" onclick="promptPartialDebtPay('${item.kind}','${item.id}')">Thu bớt</button>` : ''}
+                <button type="button" class="iconbtn" onclick="editRecord('${item.kind}','${item.id}')">${isPeriodManuallyClosed(selectedPeriodObj) ? '👁 Xem' : 'Sửa'}</button>
               </div>
             </div>`;
           }
@@ -4204,8 +4670,9 @@ function exportOrdersCsv() {
 
 function getOrdersViewData() {
   const q = query.toLowerCase();
-  const all = db.orderNotes || [];
   const activeBp = getSelectedBusinessPeriod();
+  const isLockedBp = isPeriodManuallyClosed(activeBp);
+  const all = (db.orderNotes || []).filter(o => isDateInPeriod(o.date, activeBp));
   const filtered = all.filter(o => {
     if (window.ordersPeriodOnly && !matchesDateFilter(o.date, { startDate: activeBp.startDate, endDate: activeBp.endDate })) return false;
     const packNames = Array.isArray(o.packagingItems) ? o.packagingItems.map(x => x.name).join(' ') : '';
@@ -4294,16 +4761,16 @@ function getOrdersViewData() {
       </td>
       <td data-label="Trạng thái & Thao tác">
         <div style="display:flex;flex-direction:column;align-items:flex-start;gap:6px">
-          ${statusSelect('order', o.id, o.status, orderStages)}
+          ${isLockedBp ? `<span class="status ${statusClass(o.status)}">${esc(o.status)}</span>` : statusSelect('order', o.id, o.status, orderStages)}
           ${o.note ? `<div class="note-box">${esc(o.note)}</div>` : ''}
           ${o.updatedAt ? `<span class="ts-stamp">🕒 ${esc(o.updatedAt)}</span>` : ''}
           <div class="row-actions" style="margin-top:2px">
-            ${m.customerDebt > 0 ? `<button type="button" class="iconbtn primary-tint" onclick="settleOrderDebt('${o.id}','customer')">Thu đủ</button>` : ''}
-            ${m.warehouseDebt > 0 ? `<button type="button" class="iconbtn" onclick="settleOrderDebt('${o.id}','warehouse')">Đã trả cước kho</button>` : ''}
-            ${o.status !== 'Đã hủy' && currentUserRole !== 'warehouse' ? `<button type="button" class="iconbtn" onclick="openNew('profitnote',{orderId:'${o.id}'})" title="Ghi thêm khoản lãi tự ghi cho đơn này">💰 Tự ghi lãi</button>` : ''}
+            ${!isLockedBp && m.customerDebt > 0 ? `<button type="button" class="iconbtn primary-tint" onclick="settleOrderDebt('${o.id}','customer')">Thu đủ</button>` : ''}
+            ${!isLockedBp && m.warehouseDebt > 0 ? `<button type="button" class="iconbtn" onclick="settleOrderDebt('${o.id}','warehouse')">Đã trả cước kho</button>` : ''}
+            ${!isLockedBp && o.status !== 'Đã hủy' && currentUserRole !== 'warehouse' ? `<button type="button" class="iconbtn" onclick="openNew('profitnote',{orderId:'${o.id}'})" title="Ghi thêm khoản lãi tự ghi cho đơn này">💰 Tự ghi lãi</button>` : ''}
             <button type="button" class="iconbtn" onclick="copyOrderBillZalo('${o.id}')" title="Sao chép chi tiết đơn gửi Zalo cho khách">📋 Báo khách</button>
-            <button type="button" class="iconbtn" onclick="editRecord('order','${o.id}')">Sửa</button>
-            <button type="button" class="iconbtn danger-tint" onclick="deleteItemDirect('order','${o.id}')">Xóa</button>
+            <button type="button" class="iconbtn" onclick="editRecord('order','${o.id}')">${isLockedBp ? '👁 Xem' : 'Sửa'}</button>
+            ${!isLockedBp ? `<button type="button" class="iconbtn danger-tint" onclick="deleteItemDirect('order','${o.id}')">Xóa</button>` : ''}
           </div>
         </div>
       </td>
@@ -4361,9 +4828,9 @@ function getOrdersViewData() {
 }
 
 function ordersPage() {
-  const all = db.orderNotes || [];
   const activeBp = getSelectedBusinessPeriod();
-  const periodCount = all.filter(x => matchesDateFilter(x.date, { startDate: activeBp.startDate, endDate: activeBp.endDate })).length;
+  const all = (db.orderNotes || []).filter(o => isDateInPeriod(o.date, activeBp));
+  const periodCount = all.length;
   const xtCount = all.filter(x => x.lineType === 'Xách tay').length;
   const tthCount = all.filter(x => x.lineType === 'Thanh toán hộ').length;
   const kgCount = all.filter(x => x.lineType === 'Ký gửi kho').length;
@@ -4429,6 +4896,9 @@ function ordersPage() {
 // ============================================================================
 function matchIncidentalDate(dStr) {
   if (incPeriodMode === 'all') return true;
+  if (incPeriodMode === 'bizperiod') {
+    return isDateInPeriod(dStr, getSelectedBusinessPeriod());
+  }
   const d = String(dStr || dateKey()).slice(0, 10);
   if (incPeriodMode === 'day') return d === incDate;
   if (incPeriodMode === 'month') return d.startsWith(incMonth);
@@ -4452,6 +4922,7 @@ function matchIncidentalDate(dStr) {
 }
 
 function getIncPeriodLabel() {
+  if (incPeriodMode === 'bizperiod') return getSelectedBusinessPeriod().label;
   if (incPeriodMode === 'day') return `Ngày ${dateText(incDate)}`;
   if (incPeriodMode === 'week') {
     const ref = new Date((incWeekDate || dateKey()) + 'T00:00:00');
@@ -4472,6 +4943,7 @@ function getIncPeriodLabel() {
 
 function renderIncPeriodPicker() {
   return `<div class="period-bar">
+    <button type="button" class="chip ${incPeriodMode === 'bizperiod' ? 'active' : ''}" onclick="incPeriodMode='bizperiod';render()">📅 Kỳ kế toán</button>
     <button type="button" class="chip ${incPeriodMode === 'day' ? 'active' : ''}" onclick="incPeriodMode='day';render()">Ngày</button>
     <button type="button" class="chip ${incPeriodMode === 'week' ? 'active' : ''}" onclick="incPeriodMode='week';render()">Tuần</button>
     <button type="button" class="chip ${incPeriodMode === 'month' ? 'active' : ''}" onclick="incPeriodMode='month';render()">Tháng</button>
@@ -4589,13 +5061,13 @@ function getExtraShipViewData() {
       </td>
       <td data-label="Ngày phát sinh">${dateText(x.date)}</td>
       <td data-label="Trạng thái thanh toán">
-        ${statusSelect('extraship', x.id, x.status || 'Chưa thu', extraShipStatuses)}
+        ${isSelectedPeriodClosed() ? `<span class="status ${statusClass(x.status || 'Chưa thu')}">${esc(x.status || 'Chưa thu')}</span>` : statusSelect('extraship', x.id, x.status || 'Chưa thu', extraShipStatuses)}
       </td>
       <td data-label="Thao tác">
         <div class="row-actions">
-          ${x.status !== 'Đã thu' ? `<button type="button" class="iconbtn primary-tint" onclick="settleExtraShip('${x.id}')">Thu đủ</button>` : ''}
-          <button type="button" class="iconbtn" onclick="editRecord('extraship','${x.id}')">Sửa</button>
-          <button type="button" class="iconbtn danger-tint" onclick="deleteExtraShip('${x.id}')">Xóa</button>
+          ${!isSelectedPeriodClosed() && x.status !== 'Đã thu' ? `<button type="button" class="iconbtn primary-tint" onclick="settleExtraShip('${x.id}')">Thu đủ</button>` : ''}
+          <button type="button" class="iconbtn" onclick="editRecord('extraship','${x.id}')">${isSelectedPeriodClosed() ? '👁 Xem' : 'Sửa'}</button>
+          ${!isSelectedPeriodClosed() ? `<button type="button" class="iconbtn danger-tint" onclick="deleteExtraShip('${x.id}')">Xóa</button>` : ''}
         </div>
       </td>
     </tr>`;
@@ -4665,9 +5137,9 @@ function getPackagingTabViewData(cat) {
       <td data-label="Lãi đơn vị"><b class="${unitProfit >= 0 ? 'income-color' : 'expense-color'}">${unitProfit >= 0 ? '+' : ''}${money(unitProfit)} ₫</b></td>
       <td data-label="Số lượng">
         <div class="qty-stepper">
-          <button type="button" class="qty-step-btn" onclick="stepPackQty('${x.id}', -1)" title="Giảm 1">−</button>
+          ${!isSelectedPeriodClosed() ? `<button type="button" class="qty-step-btn" onclick="stepPackQty('${x.id}', -1)" title="Giảm 1">−</button>` : ''}
           <b style="min-width:28px;text-align:center">${numFmt(totalQty)}</b>
-          <button type="button" class="qty-step-btn" onclick="stepPackQty('${x.id}', 1)" title="Tăng 1">＋</button>
+          ${!isSelectedPeriodClosed() ? `<button type="button" class="qty-step-btn" onclick="stepPackQty('${x.id}', 1)" title="Tăng 1">＋</button>` : ''}
         </div>
       </td>
       <td data-label="Tổng giá vốn"><b>${money(totalCost)} ₫</b></td>
@@ -4675,8 +5147,8 @@ function getPackagingTabViewData(cat) {
       <td data-label="Tổng lãi"><b class="${totalProfit >= 0 ? 'income-color' : 'expense-color'}">${totalProfit >= 0 ? '+' : ''}${money(totalProfit)} ₫</b></td>
       <td data-label="Thao tác">
         <div class="row-actions">
-          <button type="button" class="iconbtn" onclick="editRecord('packitem','${x.id}')">Sửa</button>
-          <button type="button" class="iconbtn danger-tint" onclick="deletePackItem('${x.id}')">Xóa</button>
+          <button type="button" class="iconbtn" onclick="editRecord('packitem','${x.id}')">${isSelectedPeriodClosed() ? '👁 Xem' : 'Sửa'}</button>
+          ${!isSelectedPeriodClosed() ? `<button type="button" class="iconbtn danger-tint" onclick="deletePackItem('${x.id}')">Xóa</button>` : ''}
         </div>
       </td>
     </tr>`;
@@ -4730,6 +5202,7 @@ function restoreSamplePackCategory(cat) {
 }
 
 function stepPackQty(id, delta) {
+  if (guardClosedPeriodWrite(undefined, 'cập nhật số lượng vật tư trong kỳ đã chốt')) return;
   const item = (db.packagingCatalog || []).find(x => x.id === id);
   if (!item) return;
   item.qty = Math.max(0, parseNum(item.qty) + delta);
@@ -4742,6 +5215,7 @@ function stepPackQty(id, delta) {
 function settleExtraShip(id) {
   const item = (db.extraShipments || []).find(x => x.id === id);
   if (!item) return;
+  if (guardClosedPeriodWrite(item.date, 'thu cước ship phát sinh thuộc kỳ đã chốt')) return;
   const amt = Math.round(parseNum(item.amount));
   const prevPaid = getExtraCurrentPaid(item);
   const delta = Math.max(0, amt - prevPaid);
@@ -4771,6 +5245,7 @@ function settleExtraShip(id) {
 function deleteExtraShip(id) {
   const item = (db.extraShipments || []).find(x => x.id === id);
   if (!item) return;
+  if (guardClosedPeriodWrite(item.date, 'xóa cước ship phát sinh thuộc kỳ đã chốt')) return;
   if (!confirm(`Xóa khoản Cước ship phát sinh "${item.content || ''}" (${money(item.amount)} ₫) của khách ${item.customer || ''}?`)) return;
   saveAutoSnapshot(`Trước khi xóa cước ship ${item.orderCode || ''}`, true);
   recordClosedPeriodAdjustment(item.date, 'Xóa cước ship PS kỳ đã chốt', item.customer || item.orderCode || 'Cước ship', `Đã xóa ${item.content || ''} (${money(item.amount)} ₫)`);
@@ -4786,6 +5261,7 @@ function deleteExtraShip(id) {
 function deletePackItem(id) {
   const item = (db.packagingCatalog || []).find(x => x.id === id);
   if (!item) return;
+  if (guardClosedPeriodWrite(item.date, 'xóa vật tư đóng gói thuộc kỳ đã chốt')) return;
   if (!confirm(`Xóa sản phẩm đóng gói "${item.name}"? (Các đơn hàng cũ đã gắn sản phẩm này vẫn giữ nguyên dữ liệu lịch sử).`)) return;
   saveAutoSnapshot(`Trước khi xóa vật tư ${item.name}`, true);
   recordClosedPeriodAdjustment(item.date, 'Xóa vật tư đóng gói kỳ đã chốt', item.name, `Đã xóa khỏi danh mục đóng gói`);
@@ -4799,10 +5275,10 @@ function deletePackItem(id) {
 
 function incidentalsPage() {
   const sum = calcIncidentalsSummary();
-  const extraCount = (db.extraShipments || []).length;
-  const woodCount = (db.packagingCatalog || []).filter(x => x.category === 'wood').length;
-  const cartonCount = (db.packagingCatalog || []).filter(x => x.category === 'carton').length;
-  const shockCount = (db.packagingCatalog || []).filter(x => x.category === 'shock').length;
+  const extraCount = (db.extraShipments || []).filter(x => matchIncidentalDate(x.date)).length;
+  const woodCount = (db.packagingCatalog || []).filter(x => x.category === 'wood' && matchIncidentalDate(x.date)).length;
+  const cartonCount = (db.packagingCatalog || []).filter(x => x.category === 'carton' && matchIncidentalDate(x.date)).length;
+  const shockCount = (db.packagingCatalog || []).filter(x => x.category === 'shock' && matchIncidentalDate(x.date)).length;
   const hasFilter = Boolean(query || window.statusFilter);
 
   const topTabs = `<div class="toolbar-row">
@@ -4963,8 +5439,8 @@ function getFinanceViewData() {
     </td>
     <td data-label="Thao tác">
       <div class="row-actions">
-        <button type="button" class="iconbtn" onclick="editRecord('finance','${x.id}')">Sửa</button>
-        <button type="button" class="iconbtn danger-tint" onclick="deleteTransaction('${x.id}')">Xóa</button>
+        <button type="button" class="iconbtn" onclick="editRecord('finance','${x.id}')">${isSelectedPeriodClosed() ? '👁 Xem' : 'Sửa'}</button>
+        ${!isSelectedPeriodClosed() ? `<button type="button" class="iconbtn danger-tint" onclick="deleteTransaction('${x.id}')">Xóa</button>` : ''}
       </div>
     </td>
   </tr>`).join('');
@@ -4978,7 +5454,15 @@ function getFinanceViewData() {
 
 function getHistoryViewData() {
   const q = query.toLowerCase();
-  const logs = db.logs || [];
+  const activeBp = getSelectedBusinessPeriod();
+  const allLogs = db.logs || [];
+  const logs = logPeriodOnly
+    ? allLogs.filter(l => {
+        const m = String(l?.time || '').match(/(\d{2})\/(\d{2})\/(\d{4})/);
+        if (!m) return true;
+        return isDateInPeriod(`${m[3]}-${m[2]}-${m[1]}`, activeBp);
+      })
+    : allLogs;
   const filtered = logs.filter(l => !q || `${l.time} ${l.action} ${l.target} ${l.detail}`.toLowerCase().includes(q));
   const rows = filtered.slice(0, 120).map(l => `<tr>
     <td data-label="Thời gian"><span class="ts-stamp" style="font-size:12px">🕒 ${esc(l.time)}</span></td>
@@ -5120,7 +5604,8 @@ function renderBusinessPeriodsTab(topToolbar) {
   const periods = (db.businessPeriods || []).length ? db.businessPeriods : [getSelectedBusinessPeriod()];
   const curP = getCurrentBusinessPeriod();
   const detailObj = periods.find(p => p.id === periodDetailId) || periods.find(p => p.id === selectedBusinessPeriodId) || periods[0];
-  const isDetailClosed = detailObj && detailObj.status === 'closed' && detailObj.snapshot;
+  const isDetailClosed = isPeriodManuallyClosed(detailObj) && Boolean(detailObj.snapshot);
+  const closeHistory = [...(db.periodCloseHistory || [])].sort((a, b) => (Number(b.closedAtMs) || 0) - (Number(a.closedAtMs) || 0));
   const detailStats = isDetailClosed
     ? detailObj.snapshot
     : calcPeriodFinancials({ startDate: detailObj.startDate, endDate: detailObj.endDate, periodId: detailObj.id, asOfDate: '' });
@@ -5195,20 +5680,21 @@ function renderBusinessPeriodsTab(topToolbar) {
           </thead>
           <tbody>
             ${periods.map(p => {
-              const isCl = p.status === 'closed' && p.snapshot;
+              const pMeta = getPeriodStatusMeta(p);
+              const isCl = pMeta.key === 'closed' && Boolean(p.snapshot);
               const st = isCl ? p.snapshot : calcPeriodFinancials({ startDate: p.startDate, endDate: p.endDate, periodId: p.id, asOfDate: '' });
               const endDebt = isCl ? st.endingCustomerDebt : st.allCustomerDebt;
               const adjN = Array.isArray(p.adjustments) ? p.adjustments.length : 0;
               const isSel = detailObj && p.id === detailObj.id;
               return `<tr class="${isSel ? 'row-selected-period' : ''}">
                 <td data-label="Kỳ kinh doanh">
-                  <b>${esc(p.label)}</b>
+                  <b>${esc(p.periodName || p.label)}</b>
                   <div class="subline">Từ ${dateText(p.startDate)} đến ${dateText(p.endDate)}</div>
                   ${adjN > 0 ? `<span class="biz-adj-pill" style="margin-top:4px">⚠ ${adjN} điều chỉnh sau chốt</span>` : ''}
                 </td>
                 <td data-label="Trạng thái">
-                  <span class="status ${isCl ? 's-slate' : 's-green'}">${isCl ? '🔒 Đã chốt' : '● Đang hoạt động'}</span>
-                  <div class="subline">${isCl ? esc(p.closedAt) : `Chốt 00:00 ngày ${dateText(getNextBusinessPeriod(curP).startDate)}`}</div>
+                  <span class="ap-status-badge ${pMeta.cls}">${pMeta.badge}</span>
+                  <div class="subline">${isCl ? `${esc(p.closedAt)}${p.closedBy ? ` · ${esc(p.closedBy)}` : ''}` : pMeta.key === 'open' ? 'Chờ Admin kiểm tra & chốt sổ' : `Chuyển kỳ mới 00:00 ${dateText(getNextBusinessPeriod(curP).startDate)}`}</div>
                 </td>
                 <td data-label="Lưu lượng đơn">
                   <b>${st.totalTrafficOrders || 0} đơn</b>
@@ -5227,6 +5713,7 @@ function renderBusinessPeriodsTab(topToolbar) {
                 </td>
                 <td data-label="Thao tác">
                   <div class="row-actions">
+                    ${pMeta.key !== 'closed' && currentUserRole === 'admin' ? `<button type="button" class="iconbtn primary-tint" onclick="openClosePeriodModal('${esc(p.id)}')">🔒 Chốt sổ</button>` : ''}
                     <button type="button" class="iconbtn ${isSel ? 'primary-tint' : ''}" onclick="periodDetailId='${esc(p.id)}';render()">Đối chiếu</button>
                     <button type="button" class="iconbtn" onclick="openBusinessPeriodOnDashboard('${esc(p.id)}')">Mở Dashboard</button>
                   </div>
@@ -5236,6 +5723,41 @@ function renderBusinessPeriodsTab(topToolbar) {
           </tbody>
         </table>
       </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">📜 Lịch Sử Chốt Sổ Kỳ Kế Toán (${closeHistory.length} lần chốt)</div>
+          <div class="panel-sub">Lưu bền vững ngày giờ thực tế chốt sổ, người thực hiện và toàn bộ chỉ số đối chiếu tại thời điểm chốt</div>
+        </div>
+      </div>
+      ${closeHistory.length ? `<div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Tên kỳ kế toán</th>
+              <th>Khoảng ngày</th>
+              <th>Thời gian chốt thực tế</th>
+              <th>Người thực hiện</th>
+              <th>Doanh thu / Chi phí</th>
+              <th>Lợi nhuận chốt</th>
+              <th>Công nợ chốt</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${closeHistory.map(h => `<tr>
+              <td data-label="Tên kỳ"><b>${esc(h.periodName || h.label)}</b><div class="subline">${h.totalTrafficOrders || 0} đơn</div></td>
+              <td data-label="Khoảng ngày">${dateText(h.startDate)} → ${dateText(h.endDate)}</td>
+              <td data-label="Thời gian chốt"><span class="ts-stamp">🕒 ${esc(h.closedAt)}</span></td>
+              <td data-label="Người thực hiện"><b>${esc(h.closedBy || 'Admin')}</b></td>
+              <td data-label="Doanh thu / Chi phí"><div>Thu: <b class="blue-color">${money(h.totalRevenue || 0)} ₫</b></div><div class="subline expense-color">Chi: −${money(h.totalExpense || 0)} ₫</div></td>
+              <td data-label="Lợi nhuận chốt" class="${(h.totalProfit || 0) >= 0 ? 'income-color' : 'expense-color'}"><b>${(h.totalProfit || 0) >= 0 ? '+' : ''}${money(h.totalProfit || 0)} ₫</b>${(h.manualProfit || 0) > 0 ? `<div class="subline">Tự ghi: +${money(h.manualProfit)} ₫</div>` : ''}</td>
+              <td data-label="Công nợ chốt"><b class="${(h.totalDebt || 0) > 0 ? 'amber-color' : 'income-color'}">${money(h.totalDebt || 0)} ₫</b><div class="subline">Lũy kế: ${money(h.endingCustomerDebt || 0)} ₫</div></td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>` : '<div class="empty" style="padding:18px"><p>Chưa có kỳ kế toán nào được chốt sổ thủ công. Khi đối soát xong, bấm nút <b>🔒 CHỐT SỔ</b> để lưu lịch sử tại đây.</p></div>'}
     </section>
 
     <section class="panel">
@@ -5336,19 +5858,22 @@ function renderBusinessPeriodsTab(topToolbar) {
 function financePage() {
   const filterSpec = getActivePeriodFilter();
   const selectedPeriodObj = periodMode === 'bizperiod' ? getSelectedBusinessPeriod() : null;
-  const s = (selectedPeriodObj && selectedPeriodObj.status === 'closed' && selectedPeriodObj.snapshot)
+  const s = (isPeriodManuallyClosed(selectedPeriodObj) && selectedPeriodObj.snapshot)
     ? selectedPeriodObj.snapshot
     : calcPeriodFinancials(filterSpec);
   const liveAllStats = calcPeriodFinancials('');
-  const curBizP = getCurrentBusinessPeriod();
+  const activeBpForFin = getSelectedBusinessPeriod();
+  const curBizP = activeBpForFin;
   const curBizStats = calcPeriodFinancials({ startDate: curBizP.startDate, endDate: curBizP.endDate, periodId: curBizP.id, asOfDate: '' });
+  const isFinLocked = isPeriodManuallyClosed(activeBpForFin);
 
   const debtOrdersCount = (db.orderNotes || []).filter(o => {
+    if (!isDateInPeriod(o.date, activeBpForFin)) return false;
     if (o.status === 'Đã hủy') return false;
     const m = calcOrderMetrics(o);
     return m.customerDebt > 0 || m.warehouseDebt > 0 || m.partnerDebt > 0;
   }).length;
-  const closedCount = (db.businessPeriods || []).filter(p => p.status === 'closed').length;
+  const closedCount = (db.businessPeriods || []).filter(p => isPeriodManuallyClosed(p)).length;
 
   const topToolbar = `<div class="toolbar-row">
     <div class="subtabs" role="tablist" aria-label="Chế độ xem tài chính">
@@ -5506,12 +6031,14 @@ function financePage() {
       }
     });
 
-    const whEligibleList = getEligibleUnpaidWarehouseOrders();
+    const whEligibleList = getEligibleUnpaidWarehouseOrders(activeBpForFin);
     const whFilteredList = getFilteredUnpaidWarehouseOrders(whEligibleList);
     const whFiltSum = summarizeWarehouseDebtEntries(whFilteredList);
     const whHasFilter = hasActiveWarehouseDebtFilter();
-    const whStats = calcWarehouseCostStats();
-    const whBatches = [...(db.warehouseSettlements || [])].sort((a, b) => (Number(b.updatedAtMs) || 0) - (Number(a.updatedAtMs) || 0));
+    const whStats = calcWarehouseCostStats(activeBpForFin);
+    const whBatches = [...(db.warehouseSettlements || [])]
+      .filter(b => isDateInPeriod(b.date, activeBpForFin))
+      .sort((a, b) => (Number(b.updatedAtMs) || 0) - (Number(a.updatedAtMs) || 0));
 
     const oldPeriodDebtOnly = Math.max(0, liveAllStats.allCustomerDebt - curBizStats.periodNewCustomerDebt);
 
@@ -5581,7 +6108,7 @@ function financePage() {
                 class="wh-settle-btn"
                 id="bulkWarehouseSettleBtn"
                 onclick="openWarehouseBulkSettleModal('confirm')"
-                ${whStats.unpaidCount === 0 ? 'disabled title="Tất cả các đơn đều đã thanh toán cước kho"' : `title="Tất toán đồng loạt ${whStats.unpaidCount} đơn cước kho đang chờ"`}
+                ${whStats.unpaidCount === 0 || isFinLocked ? `disabled title="${isFinLocked ? 'Kỳ đã chốt sổ — chỉ xem' : 'Tất cả các đơn đều đã thanh toán cước kho'}"` : `title="Tất toán đồng loạt ${whStats.unpaidCount} đơn cước kho đang chờ"`}
               >✓ TẤT TOÁN${whStats.unpaidCount > 0 ? ` (${whStats.unpaidCount})` : ''}</button>
             </div>
           </div>
@@ -5759,15 +6286,20 @@ function financePage() {
 
   // Tab 4: History (Audit Log)
   const histData = getHistoryViewData();
+  const activeHistBp = getSelectedBusinessPeriod();
   return `<div class="section-stack">
     ${topToolbar}
     <section class="panel">
       <div class="panel-head">
         <div>
-          <div class="panel-title">🕒 Lịch sử mỗi khi chỉnh sửa (Audit Log)</div>
-          <div class="panel-sub">Ghi nhận chi tiết giờ, phút, giây và nội dung thay đổi mỗi khi tạo mới, sửa, đổi trạng thái hoặc xóa</div>
+          <div class="panel-title">🕒 Lịch sử hoạt động (${logPeriodOnly ? esc(activeHistBp.periodName || activeHistBp.label) : 'Toàn bộ'})</div>
+          <div class="panel-sub">Ghi nhận chi tiết giờ, phút, giây và nội dung thay đổi mỗi khi tạo mới, sửa, đổi trạng thái, chốt sổ hoặc xóa</div>
         </div>
-        <span class="result-count" id="resultCount">${histData.filteredCount} / ${histData.totalCount} hoạt động</span>
+        <div class="row-actions">
+          <button type="button" class="btn small ${logPeriodOnly ? 'primary' : ''}" onclick="logPeriodOnly=true;render()">Theo kỳ đang chọn</button>
+          <button type="button" class="btn small ${!logPeriodOnly ? 'primary' : ''}" onclick="logPeriodOnly=false;render()">Toàn bộ lịch sử</button>
+          <span class="result-count" id="resultCount">${histData.filteredCount} / ${histData.totalCount} hoạt động</span>
+        </div>
       </div>
       <div class="filters">
         <div class="search">
@@ -5847,7 +6379,10 @@ function tableShell(title, sub, placeholder, statuses, tableHtml, totalCount, fi
 
 function getShipmentsViewData() {
   const q = query.toLowerCase();
-  const filtered = (db.shipments || []).filter(o => {
+  const activeBp = getSelectedBusinessPeriod();
+  const isLockedBp = isPeriodManuallyClosed(activeBp);
+  const allInPeriod = (db.shipments || []).filter(o => isDateInPeriod(o.date, activeBp));
+  const filtered = allInPeriod.filter(o => {
     const normPlat = normalizePlatformName(o.platform);
     const matchQ = `${o.customer} ${o.code} ${o.waybill} ${o.product} ${normPlat} ${o.packagingType || ''} ${o.phone} ${o.note || ''}`.toLowerCase().includes(q);
     if (window.platformFilter && normPlat !== window.platformFilter) return false;
@@ -5885,29 +6420,30 @@ function getShipmentsViewData() {
       ${o.updatedAt ? `<span class="ts-stamp">🕒 ${esc(o.updatedAt)}</span>` : ''}
     </td>
     <td data-label="Ngày tạo">${dateText(o.date)}</td>
-    <td data-label="Trạng thái">${statusSelect('shipment', o.id, o.status, shipStages)}</td>
+    <td data-label="Trạng thái">${isLockedBp ? `<span class="status ${statusClass(o.status)}">${esc(o.status)}</span>` : statusSelect('shipment', o.id, o.status, shipStages)}</td>
     <td data-label="Thao tác">
       <div class="row-actions">
         ${linkedOrder
           ? `<button type="button" class="iconbtn primary-tint" onclick="editRecord('order','${linkedOrder.id}')" title="Mở Note đơn tính lãi đã liên kết">✓ Xem Note đơn</button>`
-          : `<button type="button" class="iconbtn primary-tint" onclick="makeOrderFromShipment('${o.id}')" title="Tạo Note đơn tính cước & lãi từ vận đơn này">＋ Tính lãi</button>`}
+          : (!isLockedBp ? `<button type="button" class="iconbtn primary-tint" onclick="makeOrderFromShipment('${o.id}')" title="Tạo Note đơn tính cước & lãi từ vận đơn này">＋ Tính lãi</button>` : '')}
         <a class="iconbtn" target="_blank" rel="noopener" href="https://www.17track.net/en#nums=${encodeURIComponent(o.waybill)}">Tra cứu ↗</a>
-        <button type="button" class="iconbtn" onclick="editRecord('shipment','${o.id}')">Sửa</button>
-        <button type="button" class="iconbtn danger-tint" onclick="deleteItemDirect('shipment','${o.id}')">Xóa</button>
+        <button type="button" class="iconbtn" onclick="editRecord('shipment','${o.id}')">${isLockedBp ? '👁 Xem' : 'Sửa'}</button>
+        ${!isLockedBp ? `<button type="button" class="iconbtn danger-tint" onclick="deleteItemDirect('shipment','${o.id}')">Xóa</button>` : ''}
       </div>
     </td>
   </tr>`;
   }).join('');
 
   return {
-    totalCount: (db.shipments || []).length,
+    totalCount: allInPeriod.length,
     filteredCount: filtered.length,
     tableHtml: renderTableInner('<th>Khách hàng</th><th>Mã vận đơn</th><th>Sản phẩm & Ghi chú</th><th>Ngày tạo</th><th>Trạng thái</th><th>Thao tác</th>', rows, 'shipments')
   };
 }
 
 function shipmentsPage() {
-  const ships = db.shipments || [];
+  const activeBp = getSelectedBusinessPeriod();
+  const ships = (db.shipments || []).filter(o => isDateInPeriod(o.date, activeBp));
   const counts = stageCounts(ships, shipStages);
   const activeCount = ships.filter(o => o.status !== 'Đã giao khách').length;
   const inTransitCount = ships.filter(o => ['Đang vận chuyển nội địa TQ', 'Đã đến kho Trung Quốc', 'Đã nhập kho Trung Quốc', 'Đang về Việt Nam'].includes(o.status)).length;
@@ -5951,7 +6487,9 @@ function safeUrl(u) {
 
 function getPurchasesViewData() {
   const q = query.toLowerCase();
-  const filtered = (db.purchases || []).filter(o => {
+  const activeBp = getSelectedBusinessPeriod();
+  const allInPeriod = (db.purchases || []).filter(o => isDateInPeriod(o.date, activeBp));
+  const filtered = allInPeriod.filter(o => {
     const normPlat = normalizePlatformName(o.platform);
     const matchQ = `${o.customer} ${o.code} ${o.product} ${normPlat} ${o.phone} ${o.variant || ''} ${o.note || ''}`.toLowerCase().includes(q);
     if (window.platformFilter && normPlat !== window.platformFilter) return false;
@@ -5989,32 +6527,33 @@ function getPurchasesViewData() {
       <div>Giá gốc: <b>¥${numFmt(o.value)}</b></div>
       <div class="subline">${o.quote ? `Báo khách: <b>¥${numFmt(o.quote)}</b>` : 'Chưa báo giá'}</div>
     </td>
-    <td data-label="Trạng thái">${statusSelect('purchase', o.id, o.status, buyStages)}</td>
+    <td data-label="Trạng thái">${isSelectedPeriodClosed() ? `<span class="status ${statusClass(o.status)}">${esc(o.status)}</span>` : statusSelect('purchase', o.id, o.status, buyStages)}</td>
     <td data-label="Thao tác">
       <div class="row-actions">
         ${o.url ? `<a class="iconbtn" href="${safeUrl(o.url)}" target="_blank" rel="noopener">Mở link ↗</a>` : ''}
         ${linkedOrder
           ? `<button type="button" class="iconbtn primary-tint" onclick="editRecord('order','${linkedOrder.id}')" title="Mở Note đơn tính lãi đã tạo">✓ Xem Note đơn</button>`
-          : `<button type="button" class="iconbtn primary-tint" onclick="makeOrderFromPurchase('${o.id}')" title="Chuyển sang bảng Note đơn tính lãi">＋ Tính lãi</button>`}
+          : (!isSelectedPeriodClosed() ? `<button type="button" class="iconbtn primary-tint" onclick="makeOrderFromPurchase('${o.id}')" title="Chuyển sang bảng Note đơn tính lãi">＋ Tính lãi</button>` : '')}
         ${linkedShip
           ? `<button type="button" class="iconbtn" onclick="editRecord('shipment','${linkedShip.id}')" title="Mở vận đơn ký gửi đã tạo">✓ Xem Vận đơn</button>`
-          : (['Đặt hàng thành công', 'Đang đặt hàng', 'Đã thanh toán'].includes(o.status) ? `<button type="button" class="iconbtn" onclick="makeShipmentFromPurchase('${o.id}')">＋ Vận đơn</button>` : '')}
-        <button type="button" class="iconbtn" onclick="editRecord('purchase','${o.id}')">Sửa</button>
-        <button type="button" class="iconbtn danger-tint" onclick="deleteItemDirect('purchase','${o.id}')">Xóa</button>
+          : (!isSelectedPeriodClosed() && ['Đặt hàng thành công', 'Đang đặt hàng', 'Đã thanh toán'].includes(o.status) ? `<button type="button" class="iconbtn" onclick="makeShipmentFromPurchase('${o.id}')">＋ Vận đơn</button>` : '')}
+        <button type="button" class="iconbtn" onclick="editRecord('purchase','${o.id}')">${isSelectedPeriodClosed() ? '👁 Xem' : 'Sửa'}</button>
+        ${!isSelectedPeriodClosed() ? `<button type="button" class="iconbtn danger-tint" onclick="deleteItemDirect('purchase','${o.id}')">Xóa</button>` : ''}
       </div>
     </td>
   </tr>`;
   }).join('');
 
   return {
-    totalCount: (db.purchases || []).length,
+    totalCount: allInPeriod.length,
     filteredCount: filtered.length,
     tableHtml: renderTableInner('<th>Khách hàng</th><th>Sản phẩm / Ghi chú</th><th>SL</th><th>Giá / Báo khách</th><th>Trạng thái</th><th>Thao tác</th>', rows, 'purchases')
   };
 }
 
 function purchasesPage() {
-  const buys = db.purchases || [];
+  const activeBp = getSelectedBusinessPeriod();
+  const buys = (db.purchases || []).filter(o => isDateInPeriod(o.date, activeBp));
   const counts = stageCounts(buys, buyStages);
   const activeCount = buys.filter(o => !['Đặt hàng thành công', 'Đã hủy'].includes(o.status)).length;
   const totalCny = buys.filter(o => o.status !== 'Đã hủy').reduce((s, o) => s + parseNum(o.quote || o.value) * Math.max(1, parseNum(o.qty) || 1), 0);
@@ -6169,12 +6708,14 @@ function customersPage() {
 // TRANG MỚI: SỔ GHI NỢ RIÊNG (TỰ ĐỘNG GHI NỢ ĐƠN + GHI KHOẢN NỢ LẺ RIÊNG)
 // Sau khi ghi nợ vẫn hiển thị ở phần cuối Dashboard / Bảng đơn như bình thường
 // ============================================================================
-function buildUnifiedDebtEntries() {
+function buildUnifiedDebtEntries(scopePeriod = undefined) {
   const curBizP = getCurrentBusinessPeriod();
+  const filterPeriod = scopePeriod === undefined ? getSelectedBusinessPeriod() : scopePeriod;
+  const matchP = d => (!filterPeriod || isDateInPeriod(d, filterPeriod));
   const entries = [];
 
   // 1. Tự động gom mọi Note đơn khách chưa thanh toán đủ (customerDebt > 0)
-  (db.orderNotes || []).filter(o => o.status !== 'Đã hủy').forEach(o => {
+  (db.orderNotes || []).filter(o => o.status !== 'Đã hủy' && matchP(o.date)).forEach(o => {
     const m = calcOrderMetrics(o);
     if (m.customerDebt > 0) {
       const origP = getBusinessPeriodForDate(o.date);
@@ -6205,7 +6746,7 @@ function buildUnifiedDebtEntries() {
   });
 
   // 2. Tự động gom các khoản Cước ship phát sinh độc lập chưa thu đủ
-  (db.extraShipments || []).filter(x => !isExtraShipLinkedToOrder(x)).forEach(x => {
+  (db.extraShipments || []).filter(x => !isExtraShipLinkedToOrder(x) && matchP(x.date)).forEach(x => {
     const amt = Math.round(parseNum(x.amount));
     const paid = getExtraCurrentPaid(x);
     const rem = Math.max(0, amt - paid);
@@ -6238,7 +6779,7 @@ function buildUnifiedDebtEntries() {
   });
 
   // 3. Các khoản Ghi nợ riêng do người dùng tự nhập thêm (cả đang nợ & đã thu để tra cứu)
-  (db.debtNotes || []).forEach(d => {
+  (db.debtNotes || []).filter(d => matchP(d.date)).forEach(d => {
     const amt = Math.round(parseNum(d.amount));
     const paid = getDebtNoteCurrentPaid(d);
     const rem = Math.max(0, amt - paid);
@@ -6341,13 +6882,15 @@ function getDebtsViewData() {
       </td>
       <td data-label="Trạng thái & Thu nợ">
         <div style="display:flex;flex-direction:column;align-items:flex-start;gap:6px">
-          ${e.kind === 'debtnote'
-            ? statusSelect('debtnote', e.id, e.status, debtNoteStatuses)
-            : e.kind === 'extraship'
-              ? statusSelect('extraship', e.id, e.status, extraShipStatuses)
-              : `<span class="status ${statusClass(e.status)}">${esc(e.status)}</span>`}
+          ${isSelectedPeriodClosed()
+            ? `<span class="status ${statusClass(e.status)}">${esc(e.status)}</span>`
+            : (e.kind === 'debtnote'
+              ? statusSelect('debtnote', e.id, e.status, debtNoteStatuses)
+              : e.kind === 'extraship'
+                ? statusSelect('extraship', e.id, e.status, extraShipStatuses)
+                : `<span class="status ${statusClass(e.status)}">${esc(e.status)}</span>`)}
           <div class="row-actions">
-            ${e.remainingDebt > 0 ? `
+            ${!isSelectedPeriodClosed() && e.remainingDebt > 0 ? `
               <button type="button" class="iconbtn primary-tint" onclick="${e.kind === 'order' ? `settleOrderDebt('${e.id}','customer')` : e.kind === 'debtnote' ? `settleDebtNote('${e.id}')` : `settleExtraShip('${e.id}')`}">Thu đủ</button>
               <button type="button" class="iconbtn" onclick="promptPartialDebtPay('${e.kind}','${e.id}')" title="Nhập số tiền khách trả bớt 1 phần">Thu bớt</button>
             ` : ''}
@@ -6355,8 +6898,8 @@ function getDebtsViewData() {
               ? `<button type="button" class="iconbtn" onclick="copyOrderBillZalo('${e.id}')">📋 Báo khách</button>
                  <button type="button" class="iconbtn" onclick="editRecord('order','${e.id}')">Xem đơn</button>`
               : `<button type="button" class="iconbtn" onclick="copyCustomerDebtZalo('${custKey}')">📋 Nhắc Zalo</button>
-                 <button type="button" class="iconbtn" onclick="editRecord('${e.kind}','${e.id}')">Sửa</button>
-                 <button type="button" class="iconbtn danger-tint" onclick="${e.kind === 'debtnote' ? `deleteDebtNote('${e.id}')` : `deleteExtraShip('${e.id}')`}">Xóa</button>`}
+                 <button type="button" class="iconbtn" onclick="editRecord('${e.kind}','${e.id}')">${isSelectedPeriodClosed() ? '👁 Xem' : 'Sửa'}</button>
+                 ${!isSelectedPeriodClosed() ? `<button type="button" class="iconbtn danger-tint" onclick="${e.kind === 'debtnote' ? `deleteDebtNote('${e.id}')` : `deleteExtraShip('${e.id}')`}">Xóa</button>` : ''}`}
           </div>
         </div>
       </td>
@@ -6579,7 +7122,9 @@ function getProfitNotesViewData() {
     .filter(mp => {
       if (!mp || !mp.id) return false;
       const ord = orderMap.get(mp.orderId);
-      return !ord || ord.status !== 'Đã hủy';
+      if (ord && ord.status === 'Đã hủy') return false;
+      // Khoản Tự Ghi Lãi Đơn luôn đi đúng kỳ kế toán của đơn hàng tương ứng
+      return isDateInPeriod(getManualProfitEffectiveDate(mp, orderMap), activeBp);
     })
     .map(mp => {
       const ord = orderMap.get(mp.orderId) || null;
@@ -6643,8 +7188,8 @@ function getProfitNotesViewData() {
     <td data-label="Thao tác">
       <div class="row-actions">
         ${e.order ? `<button type="button" class="iconbtn" onclick="editRecord('order','${e.orderId}')">Xem đơn</button>` : ''}
-        <button type="button" class="iconbtn primary-tint" onclick="editRecord('profitnote','${e.id}')">Sửa</button>
-        <button type="button" class="iconbtn danger-tint" onclick="deleteManualProfitEntry('${e.id}')">Xóa</button>
+        <button type="button" class="iconbtn primary-tint" onclick="editRecord('profitnote','${e.id}')">${isSelectedPeriodClosed() ? '👁 Xem' : 'Sửa'}</button>
+        ${!isSelectedPeriodClosed() ? `<button type="button" class="iconbtn danger-tint" onclick="deleteManualProfitEntry('${e.id}')">Xóa</button>` : ''}
       </div>
     </td>
   </tr>`).join('');
@@ -7104,7 +7649,13 @@ function closeModal() {
   document.getElementById('modalBox')?.classList.remove('wide');
   document.getElementById('modalFooter')?.classList.remove('hidden');
   const saveBtnEl = document.getElementById('saveBtn');
-  if (saveBtnEl) saveBtnEl.textContent = '✓ Lưu thông tin';
+  if (saveBtnEl) {
+    saveBtnEl.textContent = '✓ Lưu thông tin';
+    saveBtnEl.type = 'submit';
+    saveBtnEl.onclick = null;
+  }
+  const rf = document.getElementById('recordForm');
+  if (rf) rf.dataset.readonly = '';
   cancelDeleteModal();
 }
 
@@ -7129,6 +7680,9 @@ function openNewPackItem(cat = 'wood') {
 }
 
 function openNew(kind = view === 'debts' ? 'debtnote' : view === 'profitnotes' ? 'profitnote' : view === 'ownerfinance' ? 'owner_tx' : view === 'purchases' ? 'purchase' : view === 'finance' ? 'finance' : view === 'shipments' ? 'shipment' : view === 'incidentals' ? (incTab === 'extraship' ? 'extraship' : 'packitem') : 'order', preset = {}) {
+  if (kind !== 'owner_account' && guardClosedPeriodWrite(preset?.date || undefined, 'tạo bản ghi mới trong kỳ đã chốt')) {
+    return;
+  }
   const form = document.getElementById('recordForm');
   form.reset();
   form.dataset.kind = kind;
@@ -7264,15 +7818,20 @@ function editRecord(kind, id) {
     db.transactions;
   const o = (list || []).find(x => x.id === id);
   if (!o) return;
+  const recordOrderMap = kind === 'profitnote' ? new Map((db.orderNotes || []).map(x => [x.id, x])) : null;
+  const effDate = kind === 'profitnote' ? getManualProfitEffectiveDate(o, recordOrderMap) : o.date;
+  const isReadOnlyClosed = kind !== 'owner_account' && isDateInClosedPeriod(effDate);
+  const closedPeriodMeta = isReadOnlyClosed ? getClosedPeriodForDate(effDate) : null;
 
   const form = document.getElementById('recordForm');
   form.dataset.kind = kind;
   form.dataset.id = id;
+  form.dataset.readonly = isReadOnlyClosed ? '1' : '';
   formDirty = false;
   hideFormError();
   document.getElementById('modalBox')?.classList.toggle('wide', ['order', 'packitem', 'debtnote', 'profitnote', 'owner_tx', 'personal_order'].includes(kind));
 
-  document.getElementById('modalTitle').textContent =
+  document.getElementById('modalTitle').textContent = (isReadOnlyClosed ? '👁 Xem (Đã chốt sổ) · ' : '') + (
     kind === 'order' ? 'Cập nhật Note đơn · Đóng gói & Bảng tính' :
     kind === 'debtnote' ? 'Cập nhật Khoản Ghi Nợ Riêng' :
     kind === 'profitnote' ? 'Cập nhật Khoản Tự Ghi Lãi Đơn Hàng' :
@@ -7283,15 +7842,28 @@ function editRecord(kind, id) {
     kind === 'packitem' ? 'Cập nhật sản phẩm / dịch vụ đóng gói' :
     kind === 'purchase' ? 'Cập nhật yêu cầu mua hộ' :
     kind === 'finance' ? 'Cập nhật khoản thu / chi' :
-    'Cập nhật đơn ký gửi kho';
-  document.getElementById('modalSub').textContent = o.updatedAt ? `Lần sửa gần nhất: ${o.updatedAt}` : 'Chỉnh sửa thông tin rồi bấm Lưu.';
+    'Cập nhật đơn ký gửi kho');
+  document.getElementById('modalSub').textContent = isReadOnlyClosed
+    ? `🔒 Thuộc ${closedPeriodMeta?.periodName || 'kỳ đã chốt'} — chế độ chỉ xem, không cho phép chỉnh sửa hoặc xóa.`
+    : (o.updatedAt ? `Lần sửa gần nhất: ${o.updatedAt}` : 'Chỉnh sửa thông tin rồi bấm Lưu.');
   document.getElementById('modalFooter')?.classList.remove('hidden');
-  document.getElementById('deleteZone').classList.remove('hidden');
+  document.getElementById('deleteZone').classList.toggle('hidden', isReadOnlyClosed);
   const saveBtnEl = document.getElementById('saveBtn');
-  if (saveBtnEl) saveBtnEl.textContent = '✓ Lưu thông tin';
+  if (saveBtnEl) {
+    saveBtnEl.textContent = isReadOnlyClosed ? 'Đóng' : '✓ Lưu thông tin';
+    saveBtnEl.type = isReadOnlyClosed ? 'button' : 'submit';
+    saveBtnEl.onclick = isReadOnlyClosed ? closeModal : null;
+  }
   cancelDeleteModal();
 
   renderFields(kind, o);
+  if (isReadOnlyClosed) {
+    const ff = document.getElementById('formFields');
+    if (ff) {
+      ff.innerHTML = `<div class="full ap-readonly-banner">🔒 Bản ghi thuộc <b>${esc(closedPeriodMeta?.periodName || 'kỳ đã chốt')}</b> (đã chốt lúc ${esc(closedPeriodMeta?.closedAt || '—')}). Bạn chỉ có thể xem thông tin và lịch sử đối chiếu.</div>` + ff.innerHTML;
+      ff.querySelectorAll?.('input, select, textarea, button').forEach(el => { el.disabled = true; });
+    }
+  }
   if (kind === 'order') updateOrderCalcPreview();
   else if (kind === 'packitem') updatePackItemCalcPreview();
   else if (kind === 'debtnote') updateDebtNoteCalcPreview();
@@ -8153,7 +8725,11 @@ function saveRecord(e) {
     closeModal();
     return;
   }
-  if (kind === 'warehouse_bulk_settle' || kind === 'warehouse_excel_export') {
+  if (kind === 'warehouse_bulk_settle' || kind === 'warehouse_excel_export' || kind === 'period_close_confirm' || kind === 'missing_date_audit') {
+    return;
+  }
+  if (form.dataset.readonly === '1') {
+    toast('🔒 Bản ghi thuộc kỳ đã chốt sổ (chỉ xem).');
     return;
   }
   if (kind === 'sync_config') {
@@ -8161,6 +8737,16 @@ function saveRecord(e) {
     return;
   }
   const id = form.dataset.id;
+  if (kind !== 'owner_account' && kind !== 'role_info') {
+    const newDateVal = val('date');
+    if (newDateVal && guardClosedPeriodWrite(newDateVal, 'lưu dữ liệu vào kỳ đã chốt')) return;
+    if (id) {
+      const checkKey = kind === 'order' ? 'orderNotes' : kind === 'debtnote' ? 'debtNotes' : kind === 'profitnote' ? 'manualProfits' : kind === 'owner_tx' ? 'ownerTransactions' : kind === 'personal_order' ? 'personalOrders' : kind === 'shipment' ? 'shipments' : kind === 'purchase' ? 'purchases' : kind === 'extraship' ? 'extraShipments' : kind === 'packitem' ? 'packagingCatalog' : 'transactions';
+      const oldRec = (db[checkKey] || []).find(x => x.id === id);
+      const oldDate = kind === 'profitnote' ? getManualProfitEffectiveDate(oldRec) : oldRec?.date;
+      if (oldDate && guardClosedPeriodWrite(oldDate, 'chỉnh sửa dữ liệu thuộc kỳ đã chốt')) return;
+    }
+  }
   const stamp = nowStamp();
   const stampFull = nowStamp(true);
   const nowMs = Date.now();
@@ -8634,6 +9220,10 @@ function deleteRecord(confirmedInline = false) {
   const kind = f.dataset.kind;
   const id = f.dataset.id;
   if (!id) return;
+  if (f.dataset.readonly === '1') {
+    toast('🔒 Kỳ đã chốt sổ — không thể xóa dữ liệu.');
+    return;
+  }
   if (kind === 'owner_account' && typeof OwnerFinance !== 'undefined') {
     OwnerFinance.deleteAccount(id);
     return;
@@ -8670,6 +9260,7 @@ function deleteRecord(confirmedInline = false) {
     kind === 'packitem' ? 'packagingCatalog' :
     'transactions';
   const target = (db[key] || []).find(x => x.id === id);
+  if (guardClosedPeriodWrite(target?.date, 'xóa bản ghi thuộc kỳ đã chốt')) return;
   saveAutoSnapshot(`Trước khi xóa ${target?.customer || target?.name || id}`, true);
   if (target?.date) recordClosedPeriodAdjustment(target.date, 'Xóa bản ghi kỳ đã chốt', target?.customer || target?.name || target?.category || id, `Đã xóa ${target?.product || target?.reason || target?.name || target?.content || target?.category || id}`);
   markDeletedId(id);
@@ -8691,6 +9282,7 @@ function deleteItemDirect(kind, id) {
   const key = kind === 'order' ? 'orderNotes' : kind === 'shipment' ? 'shipments' : 'purchases';
   const item = (db[key] || []).find(x => x.id === id);
   if (!item) return;
+  if (guardClosedPeriodWrite(item.date, 'xóa bản ghi thuộc kỳ đã chốt')) return;
   const label =
     kind === 'order' ? `Note đơn "${item.product || item.goodsType}"` :
     kind === 'shipment' ? `vận đơn "${item.waybill} · ${item.product}"` :
@@ -8712,6 +9304,7 @@ function deleteItemDirect(kind, id) {
 
 function deleteTransaction(id) {
   const item = (db.transactions || []).find(x => x.id === id);
+  if (guardClosedPeriodWrite(item?.date, 'xóa khoản thu chi thuộc kỳ đã chốt')) return;
   const desc = item ? `${item.type} ${money(item.amount)} ₫ (${item.category})` : 'khoản thu chi này';
   if (!confirm(`Xóa ${desc}?`)) return;
   saveAutoSnapshot(`Trước khi xóa thu chi`, true);
@@ -8770,6 +9363,7 @@ function importData(e, mergeMode = false) {
         paymentRecords: filterOutDeleted(d.paymentRecords, inDel),
         warehouseSettlements: filterOutDeleted(d.warehouseSettlements, inDel),
         businessPeriods: Array.isArray(d.businessPeriods) ? d.businessPeriods : [],
+        periodCloseHistory: Array.isArray(d.periodCloseHistory) ? d.periodCloseHistory : [],
         deletedIds: inDel,
         _catalogInitialized: true,
         _ownerAccountsInitialized: true,
@@ -8866,6 +9460,7 @@ function dbCounts(d = db) {
     ownerTransactions: (d.ownerTransactions || []).length,
     personalOrders: (d.personalOrders || []).length,
     warehouseSettlements: (d.warehouseSettlements || []).length,
+    periodCloseHistory: (d.periodCloseHistory || []).length,
     packagingCatalog: (d.packagingCatalog || []).length
   };
 }
@@ -8944,6 +9539,7 @@ function restoreAutoSnapshot(snapId) {
     paymentRecords: filterOutDeleted(d.paymentRecords, snapDel),
     warehouseSettlements: filterOutDeleted(d.warehouseSettlements, snapDel),
     businessPeriods: Array.isArray(d.businessPeriods) ? d.businessPeriods : [],
+    periodCloseHistory: Array.isArray(d.periodCloseHistory) ? d.periodCloseHistory : [],
     deletedIds: snapDel,
     _catalogInitialized: true,
     _ownerAccountsInitialized: true,
@@ -8978,10 +9574,11 @@ function isUntouchedSeedDB(candidate) {
   const otxs = candidate.ownerTransactions || [];
   const pords = candidate.personalOrders || [];
   const whs = candidate.warehouseSettlements || [];
+  const pchs = candidate.periodCloseHistory || [];
   const packs = candidate.packagingCatalog || [];
 
   if (orders.length !== 2 || ships.length !== 3 || buys.length !== 2 || txs.length !== 2) return false;
-  if (extras.length > 0 || dnotes.length > 0 || mprofs.length > 0 || otxs.length > 0 || pords.length > 0 || whs.length > 0) return false;
+  if (extras.length > 0 || dnotes.length > 0 || mprofs.length > 0 || otxs.length > 0 || pords.length > 0 || whs.length > 0 || pchs.length > 0) return false;
   if (orders.some(x => !seedOrderIds.has(x.id) || (x.history && x.history.length > 1) || x.updatedAtMs)) return false;
   if (ships.some(x => !seedShipIds.has(x.id) || (x.history && x.history.length > 0) || x.updatedAtMs)) return false;
   if (buys.some(x => !seedBuyIds.has(x.id) || (x.history && x.history.length > 0) || x.updatedAtMs)) return false;
@@ -9009,6 +9606,7 @@ function normalizeIncomingDB(raw) {
     paymentRecords: toArr(raw.paymentRecords),
     warehouseSettlements: toArr(raw.warehouseSettlements),
     businessPeriods: toArr(raw.businessPeriods),
+    periodCloseHistory: toArr(raw.periodCloseHistory),
     deletedIds: (raw.deletedIds && typeof raw.deletedIds === 'object') ? { ...raw.deletedIds } : {}
   };
 }
@@ -9021,7 +9619,7 @@ function smartMergeDB(localDb, remoteRaw, opts = {}) {
     remoteDb.orderNotes.length + remoteDb.shipments.length + remoteDb.purchases.length +
     remoteDb.transactions.length + remoteDb.extraShipments.length + remoteDb.debtNotes.length +
     remoteDb.manualProfits.length + remoteDb.ownerTransactions.length + remoteDb.personalOrders.length +
-    remoteDb.warehouseSettlements.length > 0;
+    remoteDb.warehouseSettlements.length + remoteDb.periodCloseHistory.length > 0;
 
   // Nếu máy mới mở lần đầu (chỉ có dữ liệu mẫu chưa sửa) và trên mây đã có dữ liệu thật -> tải thẳng dữ liệu thật về
   if (remoteHasData && isUntouchedSeedDB(localDb)) {
@@ -9041,6 +9639,7 @@ function smartMergeDB(localDb, remoteRaw, opts = {}) {
       paymentRecords: remoteDb.paymentRecords,
       warehouseSettlements: remoteDb.warehouseSettlements,
       businessPeriods: remoteDb.businessPeriods,
+      periodCloseHistory: remoteDb.periodCloseHistory,
       deletedIds: remoteDb.deletedIds || {},
       _catalogInitialized: true,
       _ownerAccountsInitialized: true,
@@ -9085,18 +9684,21 @@ function smartMergeDB(localDb, remoteRaw, opts = {}) {
     return Array.from(map.values()).map(v => v.item);
   };
 
-  // Gộp kỳ kinh doanh: ưu tiên bản đã chốt (closed + snapshot) để bảo toàn lịch sử đồng nhất giữa nhiều máy
+  // Gộp kỳ kế toán: CHỈ ưu tiên khóa bất biến đối với kỳ đã chốt thủ công (manualClosed === true)
   const mergePeriods = (localArr = [], remoteArr = []) => {
     const map = new Map();
     const put = p => {
       if (!p || !p.id) return;
-      const ex = map.get(p.id);
-      if (!ex) { map.set(p.id, p); return; }
-      const pClosed = p.status === 'closed' && p.snapshot;
-      const exClosed = ex.status === 'closed' && ex.snapshot;
-      if (pClosed && !exClosed) { map.set(p.id, p); return; }
+      const normalized = (p.status === 'closed' && !p.manualClosed)
+        ? { ...p, status: 'open', manualClosed: false, closedAt: '', closedAtMs: 0, closedBy: '', snapshot: null }
+        : p;
+      const ex = map.get(normalized.id);
+      if (!ex) { map.set(normalized.id, normalized); return; }
+      const pClosed = isPeriodManuallyClosed(normalized);
+      const exClosed = isPeriodManuallyClosed(ex);
+      if (pClosed && !exClosed) { map.set(normalized.id, normalized); return; }
       if (!pClosed && exClosed) return;
-      if ((Number(p.updatedAtMs) || 0) >= (Number(ex.updatedAtMs) || 0)) map.set(p.id, p);
+      if ((Number(normalized.updatedAtMs) || 0) >= (Number(ex.updatedAtMs) || 0)) map.set(normalized.id, normalized);
     };
     (localArr || []).forEach(put);
     (remoteArr || []).forEach(put);
@@ -9122,6 +9724,7 @@ function smartMergeDB(localDb, remoteRaw, opts = {}) {
     paymentRecords: mergeList(localDb.paymentRecords, remoteDb.paymentRecords),
     warehouseSettlements: mergeList(localDb.warehouseSettlements, remoteDb.warehouseSettlements),
     businessPeriods: mergePeriods(localDb.businessPeriods, remoteDb.businessPeriods),
+    periodCloseHistory: mergeList(localDb.periodCloseHistory, remoteDb.periodCloseHistory),
     deletedIds: mergedDeleted,
     _catalogInitialized: true,
     _ownerAccountsInitialized: true,
