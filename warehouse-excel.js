@@ -66,17 +66,18 @@
 
     const ord = order && typeof order === 'object' ? order : {};
 
-    // 1. Loại bỏ URL & email trước để không cắt nửa chuỗi
+    // 1. Loại bỏ các cặp nhãn liên hệ MXH / SĐT / địa chỉ KỂ CẢ khi giá trị là URL hoặc email
+    //    (negative lookahead ngăn nhãn rỗng "ăn" mất nhãn kế tiếp kiểu "SĐT Zalo: bimat_zl" hay "FB: WeChat: wx_bimat")
+    const labelPat = '(?:facebook|fb|zalo|wechat|wx|sđt|sdt|đt|tel|phone|hotline|email|mail|liên\\s*hệ|lien\\s*he|lh|địa\\s*chỉ|dia\\s*chi)';
+    const nextLabelGuard = `(?!${labelPat}(?:\\s*[:=\\-]|(?=[\\s,;()|\\/]|$)))`;
+    text = text
+      .replace(new RegExp(`${labelPat}\\s*[:=\\-]\\s*${nextLabelGuard}[^\\s,;()|]+`, 'gi'), ' ')
+      .replace(new RegExp(`(?:^|[\\s,;()|\\/])${labelPat}\\s+${nextLabelGuard}[^\\s,;()|]+`, 'gi'), ' ');
+
+    // 2. Loại bỏ URL & email còn sót lại (không có nhãn đi trước)
     text = text
       .replace(/(?:https?:\/\/|www\.|fb\.com\/|facebook\.com\/|zalo\.me\/)\S+/gi, ' ')
       .replace(/\S+@\S+\.\S+/g, ' ');
-
-    // 2. Loại bỏ các cặp nhãn liên hệ MXH / SĐT / địa chỉ trước khi xóa exactSecrets
-    //    (negative lookahead ngăn nhãn này "ăn" mất nhãn kế tiếp kiểu "SĐT Zalo: bimat_zl")
-    const labelPat = '(?:facebook|fb|zalo|wechat|wx|sđt|sdt|đt|tel|phone|hotline|liên\\s*hệ|lien\\s*he|lh|địa\\s*chỉ|dia\\s*chi)';
-    text = text
-      .replace(new RegExp(`${labelPat}\\s*[:=\\-]\\s*[^\\s,;()|\\/]+`, 'gi'), ' ')
-      .replace(new RegExp(`\\b${labelPat}\\s+(?!${labelPat}(?:\\s*[:=\\-]|\\b))[^\\s,;()|\\/]+`, 'gi'), ' ');
 
     // 3. Loại bỏ chính xác các trường định danh khách hàng nếu vô tình dính trong tên hàng hóa
     const exactSecrets = [];
@@ -104,11 +105,11 @@
       text = text.replace(re, ' ');
     });
 
-    // 4. Dọn sạch số điện thoại còn sót, mã đơn nội bộ và nhãn liên hệ trơ trọi
+    // 4. Dọn sạch số điện thoại còn sót, mã đơn nội bộ và nhãn liên hệ trơ trọi (hỗ trợ cả tiếng Việt có dấu)
     text = text
       .replace(/(?:\+?84|0)\d[\d\s.\-]{7,11}\d/g, ' ')
       .replace(/\b(?:DR|DC)\d{3,}\b/gi, ' ')
-      .replace(new RegExp(`\\b${labelPat}\\s*[:=\\-]?`, 'gi'), ' ')
+      .replace(new RegExp(`(^|[\\s,;()|\\/])${labelPat}\\s*[:=\\-]?(?=[\\s,;()|\\/]|$)`, 'gi'), '$1 ')
       .replace(/\(\s*\)/g, ' ')
       .replace(/\[\s*\]/g, ' ');
 
